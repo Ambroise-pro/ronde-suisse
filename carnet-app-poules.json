@@ -1,0 +1,13 @@
+{
+  "id": "ronde-suisse-poules",
+  "name": "Poules",
+  "version": "1.0.0",
+  "icon": "🏆",
+  "description": "Tournoi par poules : répartition des élèves, matchs, scores et classement.",
+  "activity": "Badminton",
+  "author": "Ambroise Le Pannérer",
+  "category": "jeux",
+  "records": "Le rang, les points, les victoires et le détail des matchs de chaque élève dans sa poule, mis à jour automatiquement à chaque score saisi.",
+  "permissions": ["students", "results"],
+  "url": "https://ronde-suisse.vercel.app/poules.html"
+}

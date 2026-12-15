@@ -1,0 +1,13 @@
+{
+  "id": "ronde-suisse",
+  "name": "Ronde suisse",
+  "version": "1.0.0",
+  "icon": "🏸",
+  "description": "Tournoi en ronde suisse avec chrono, rotations de terrains et classement en direct.",
+  "activity": "Badminton",
+  "author": "Ambroise Le Pannérer",
+  "category": "jeux",
+  "records": "Le classement de chaque élève (rang, points, victoires, différence de points, Buchholz) et le détail de ses matchs, mis à jour automatiquement à chaque score saisi.",
+  "permissions": ["students", "results"],
+  "url": "https://ronde-suisse.vercel.app/"
+}
