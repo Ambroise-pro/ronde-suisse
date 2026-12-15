@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Poules - BadSwiss</title>
   <link rel="icon" type="image/png" href="logo.png">
+  <script src="e2e.js"></script>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://unpkg.com/lucide@latest"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
@@ -40,6 +41,17 @@
     }
 
     const docKey = sessionId ? `${tournamentId}-${sessionId}` : `${tournamentId}-default`;
+
+    // E2E : clé dans le fragment d'URL (#k=...), jamais envoyée au serveur
+    const keyReady = (async () => {
+      const found = await E2E.initKeyFromUrl(docKey);
+      if (!found && role === "admin") {
+        const k = await E2E.createKey(docKey);
+        const u = new URL(window.location.href);
+        u.hash = `k=${k}`;
+        history.replaceState({}, "", u.toString());
+      }
+    })();
     const docRef = doc(db, "poules", docKey);
     let state = null;
     let currentStep = 1;
@@ -91,7 +103,18 @@
     };
 
     const persist = async (data) => {
-      await updateDoc(docRef, data);
+      await keyReady;
+      const out = { ...data };
+      try {
+        if (out.freePlayers) out.freePlayers = await E2E.encPlayers(out.freePlayers);
+        if (out.pools) {
+          out.pools = await Promise.all(out.pools.map(async (pool) => ({
+            ...pool,
+            players: await E2E.encPlayers(pool.players)
+          })));
+        }
+      } catch (e) { alert(e.message); return; }
+      await updateDoc(docRef, out);
     };
 
     const stepLabels = {
@@ -128,7 +151,7 @@
       document.getElementById("role-label").innerText = role === "admin" ? "Prof" : "Élève";
       const sessionEl = document.getElementById("session-id");
       if (sessionEl) sessionEl.innerText = sessionId || "-";
-      const adminLink = `?t=${tournamentId}&role=admin${sessionId ? `&s=${sessionId}` : ""}`;
+      const adminLink = E2E.withKey(`?t=${tournamentId}&role=admin${sessionId ? `&s=${sessionId}` : ""}`);
       document.getElementById("link-admin").href = adminLink;
       document.getElementById("link-admin").innerText = adminLink;
       const headerQr = document.getElementById("header-qr");
@@ -267,15 +290,15 @@
       }
     };
 
-    const playerLink = (pool) => `${baseUrl}?t=${tournamentId}&role=player${sessionId ? `&s=${sessionId}` : ""}${pool ? `&pool=${pool}` : ""}`;
-    const playerLinkBase = () => `${baseUrl}?t=${tournamentId}&role=player${sessionId ? `&s=${sessionId}` : ""}`;
+    const playerLink = (pool) => E2E.withKey(`${baseUrl}?t=${tournamentId}&role=player${sessionId ? `&s=${sessionId}` : ""}${pool ? `&pool=${pool}` : ""}`);
+    const playerLinkBase = () => E2E.withKey(`${baseUrl}?t=${tournamentId}&role=player${sessionId ? `&s=${sessionId}` : ""}`);
 
     const renderQr = (container, url) => {
       if (!container) return;
       container.innerHTML = "";
       // QRCode lib writes into provided element
       // eslint-disable-next-line no-undef
-      new QRCode(container, { text: url, width: 96, height: 96 });
+      new QRCode(container, { text: url, width: 96, height: 96, correctLevel: QRCode.CorrectLevel.L });
     };
 
     const renderPlayer = () => {
@@ -712,8 +735,13 @@
     signInAnonymously(auth).then(() => {
       if (role === "admin") ensureDoc();
     });
-    onSnapshot(docRef, (snap) => {
-      const data = snap.exists() ? snap.data() : defaultState();
+    let snapSeq = 0;
+    onSnapshot(docRef, async (snap) => {
+      const seq = ++snapSeq;
+      await keyReady;
+      // E2E : déchiffrer les jetons enc1.* avant affichage
+      const data = await E2E.decryptDeep(snap.exists() ? snap.data() : defaultState());
+      if (seq !== snapSeq) return;
       if (!data.sport) data.sport = "badminton";
       if (!data.pools) data.pools = [];
       if (!data.freePlayers) data.freePlayers = [];
@@ -734,7 +762,6 @@
   <div class="max-w-6xl mx-auto p-4 space-y-6">
     <header id="main-header" class="flex flex-col md:flex-row justify-between gap-3 items-start md:items-center bg-white border border-slate-200 rounded-2xl shadow-sm p-4 sticky top-2 z-30 hidden">
       <div class="flex items-center gap-3">
-        <img src="AFM_TELETHON.png" alt="AFM Téléthon" class="h-12 w-auto drop-shadow">
         <div>
           <div class="text-xs uppercase text-slate-400 font-bold">Code tournoi</div>
           <div class="text-2xl font-black" id="tour-id">...</div>

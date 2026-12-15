@@ -11,6 +11,7 @@
     <script src="https://unpkg.com/lucide@latest"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
     
+    <script src="e2e.js"></script>
     <!-- Firebase Setup -->
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
@@ -103,6 +104,7 @@
         }
 
         async function init() {
+            if (window.tournamentId) await E2E.initKeyFromUrl(window.tournamentId);
             try { await signInAnonymously(auth); } catch (e) { }
             onAuthStateChanged(auth, (user) => {
                 if (user) {
@@ -118,10 +120,14 @@
 
         function setupListener(tid) {
             window.docRef = doc(db, 'artifacts', window.appId, 'public', 'data', 'tournaments', tid);
-            onSnapshot(window.docRef, (docSnap) => {
+            let snapSeq = 0;
+            onSnapshot(window.docRef, async (docSnap) => {
+                const seq = ++snapSeq;
                 document.getElementById('loading-screen').classList.add('hidden');
                 if (docSnap.exists()) {
-                    const data = docSnap.data();
+                    // E2E : les noms arrivent chiffrés (jetons enc1.*), on les déchiffre avant affichage
+                    const data = await E2E.decryptDeep(docSnap.data());
+                    if (seq !== snapSeq) return; // un snapshot plus récent est arrivé entre-temps
                     if (window.adminKeyParam && data.adminKey && window.adminKeyParam === data.adminKey) {
                         storeAdminKey(data.id, data.adminKey);
                         window.adminKeyParam = null;
@@ -238,6 +244,7 @@
             btn.innerHTML = "Création..."; btn.disabled = true;
             
             const newId = 'T_' + Math.random().toString(36).substr(2, 6).toUpperCase();
+            await E2E.createKey(newId); // clé locale uniquement (fragment d'URL + localStorage)
             const initialData = {
                 id: newId,
                 adminId: window.currentUser.uid,
@@ -255,13 +262,22 @@
             try {
                 await setDoc(doc(db, 'artifacts', window.appId, 'public', 'data', 'tournaments', newId), initialData);
                 window.tournamentId = newId;
-                const newUrl = `${window.location.pathname}?t=${newId}`;
+                const newUrl = `${window.location.pathname}?t=${newId}#k=${E2E.getKeyString()}`;
                 window.history.pushState({path: newUrl}, '', newUrl);
                 setupListener(newId);
             } catch (e) { alert(e.message); btn.disabled = false; }
         };
 
-        window.updateTournament = async (newData) => { if (window.docRef) await updateDoc(window.docRef, newData); };
+        window.updateTournament = async (newData) => {
+            if (!window.docRef) return;
+            const out = { ...newData };
+            // E2E : seuls des jetons chiffrés sont écrits en base
+            if (out.players) {
+                try { out.players = await E2E.encPlayers(out.players); }
+                catch (e) { alert(e.message); return; }
+            }
+            await updateDoc(window.docRef, out);
+        };
 
         window.addPlayer = async () => {
             const input = document.getElementById('player-input');
@@ -316,10 +332,10 @@
             url.searchParams.delete('p');
 
             try {
-                await navigator.clipboard.writeText(url.toString());
+                await navigator.clipboard.writeText(E2E.withKey(url));
                 alert("Lien admin copié dans le presse-papiers.");
             } catch (e) {
-                alert("Impossible de copier automatiquement. Voici le lien :\n" + url.toString());
+                alert("Impossible de copier automatiquement. Voici le lien :\n" + E2E.withKey(url));
             }
         };
 
@@ -620,11 +636,11 @@
 
         
         window.openPlayerListModal = () => {
-            const link = `${window.location.origin}${window.location.pathname}?t=${window.tournamentId}`;
+            const link = E2E.withKey(`${window.location.origin}${window.location.pathname}?t=${window.tournamentId}`);
             document.getElementById('share-link').innerText = link;
             const qrCodeElement = document.getElementById('qrcode');
             qrCodeElement.innerHTML = '';
-            new QRCode(qrCodeElement, { text: link, width: 200, height: 200 });
+            new QRCode(qrCodeElement, { text: link, width: 200, height: 200, correctLevel: QRCode.CorrectLevel.L });
             document.getElementById('modal-qr').classList.remove('hidden');
         };
 
@@ -637,12 +653,12 @@
             url.searchParams.set('t', data.id);
             url.searchParams.set('a', data.adminKey);
             url.searchParams.delete('p');
-            const link = url.toString();
+            const link = E2E.withKey(url);
 
             document.getElementById('admin-share-link').innerText = link;
             const qrCodeElement = document.getElementById('admin-qrcode');
             qrCodeElement.innerHTML = '';
-            new QRCode(qrCodeElement, { text: link, width: 200, height: 200 });
+            new QRCode(qrCodeElement, { text: link, width: 200, height: 200, correctLevel: QRCode.CorrectLevel.L });
             document.getElementById('modal-admin-qr').classList.remove('hidden');
         };
 
@@ -1170,7 +1186,6 @@
         <!-- HEADER JOUEUR -->
         <header id="player-header" class="hidden mb-6 bg-white p-4 rounded-2xl shadow-sm border border-slate-200 flex justify-between items-center gap-4 sticky top-2 z-40">
             <div class="flex items-center gap-3">
-                <img src="AFM_TELETHON.png" alt="AFM Téléthon" class="h-12 w-auto drop-shadow-lg bg-white rounded-xl p-2 border border-yellow-200">
                 <img src="logo.png" alt="BadSwiss" class="w-10 h-10 rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
                 <div class="w-12 h-12 bg-gradient-to-br from-indigo-500 to-purple-600 rounded-full flex items-center justify-center text-white font-bold text-lg" id="player-avatar">?</div>
                 <div><div class="text-[10px] font-bold text-slate-400 uppercase">Joueur</div><div class="text-xl font-black text-slate-800 leading-none truncate max-w-[150px]" id="player-name-header">...</div></div>
@@ -1182,7 +1197,6 @@
                 </button>
                 <button onclick="openPlayerStandingsModal()" class="bg-blue-50 text-blue-700 px-4 py-2 rounded-xl font-bold text-sm flex items-center gap-2"><i data-lucide="list-ordered" class="w-4 h-4"></i> Classement</button>
                 <div class="bg-slate-50 px-4 py-2 rounded-xl border border-slate-200 text-center min-w-[100px]"><div class="text-[10px] font-bold text-slate-400 uppercase mb-0.5">Chrono</div><div class="timer-display font-mono text-2xl font-black text-slate-800 leading-none">--:--</div></div>
-                <img src="AFM_TELETHON.png" alt="AFM Téléthon" class="h-12 w-auto drop-shadow-lg bg-white rounded-xl p-2 border border-yellow-200">
             </div>
         </header>
 
@@ -1196,13 +1210,11 @@
         <!-- VUE ADMIN -->
         <div id="admin-view" class="hidden space-y-6">
             <div class="flex justify-center items-center gap-3">
-                <img src="AFM_TELETHON.png" alt="AFM Téléthon" class="h-12 w-auto drop-shadow-lg bg-white rounded-xl p-2 border border-yellow-200">
                 <div class="bg-white p-1.5 rounded-xl shadow-sm border border-slate-200 inline-flex gap-1">
                     <button onclick="switchTab('setup')" id="tab-setup" class="px-5 py-2.5 rounded-lg text-sm font-bold flex gap-2 items-center"><i data-lucide="settings" class="w-4 h-4"></i> Config</button>
                     <button onclick="switchTab('matches')" id="tab-matches" class="px-5 py-2.5 rounded-lg text-sm font-bold flex gap-2 items-center"><i data-lucide="swords" class="w-4 h-4"></i> Matchs</button>
                     <button onclick="switchTab('standings')" id="tab-standings" class="px-5 py-2.5 rounded-lg text-sm font-bold flex gap-2 items-center"><i data-lucide="list-ordered" class="w-4 h-4"></i> Classement</button>
                 </div>
-                <img src="AFM_TELETHON.png" alt="AFM Téléthon" class="h-12 w-auto drop-shadow-lg bg-white rounded-xl p-2 border border-yellow-200">
             </div>
 
             <!-- TAB CONFIG -->
