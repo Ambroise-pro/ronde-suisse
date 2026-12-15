@@ -1,0 +1,961 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Poules - BadSwiss</title>
+  <link rel="icon" type="image/png" href="logo.png">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getFirestore, doc, onSnapshot, setDoc, updateDoc, getDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    const firebaseConfig = {
+      apiKey: "AIzaSyBeRRYhs5qqtCFUy5r0f8fS81y9Vgv6Qn4",
+      authDomain: "ronde-suisse-7d42f.firebaseapp.com",
+      projectId: "ronde-suisse-7d42f",
+      storageBucket: "ronde-suisse-7d42f.firebasestorage.app",
+      messagingSenderId: "642474115702",
+      appId: "1:642474115702:web:db36b2de830ad4b8919557",
+      measurementId: "G-DSX8B370Q7"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+    const db = getFirestore(app);
+
+    const url = new URL(window.location.href);
+    const tournamentId = url.searchParams.get("t") || "demo-poules";
+    const poolId = url.searchParams.get("pool");
+    const role = url.searchParams.get("role") === "player" || poolId ? "player" : "admin";
+    let sessionId = url.searchParams.get("s") || null;
+    if (role === "admin" && !sessionId) {
+      sessionId = crypto.randomUUID().slice(0, 8);
+      const newUrl = new URL(window.location.href);
+      newUrl.searchParams.set("s", sessionId);
+      history.replaceState({}, "", newUrl.toString());
+    }
+
+    const docKey = sessionId ? `${tournamentId}-${sessionId}` : `${tournamentId}-default`;
+    const docRef = doc(db, "poules", docKey);
+    let state = null;
+    let currentStep = 1;
+    const totalSteps = 4;
+    let modalOpenPoolId = null;
+
+    const poolNames = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("");
+    const sportThemes = {
+      badminton: {
+        label: "Badminton",
+        bg: "linear-gradient(135deg,#0ea5e9 0%,#22d3ee 50%,#e0f2fe 50%)",
+        lines: "repeating-linear-gradient(0deg, rgba(255,255,255,0.7), rgba(255,255,255,0.7) 2px, transparent 2px, transparent 16px)"
+      },
+      pingpong: {
+        label: "Tennis de table",
+        bg: "linear-gradient(135deg,#0f172a 0%,#1e293b 50%,#0ea5e9 50%)",
+        lines: "repeating-linear-gradient(90deg, rgba(255,255,255,0.6), rgba(255,255,255,0.6) 2px, transparent 2px, transparent 18px)"
+      },
+      volley: {
+        label: "Volley",
+        bg: "linear-gradient(135deg,#f59e0b 0%,#fbbf24 50%,#fef3c7 50%)",
+        lines: "repeating-linear-gradient(180deg, rgba(255,255,255,0.7), rgba(255,255,255,0.7) 2px, transparent 2px, transparent 14px)"
+      },
+      foot: {
+        label: "Foot",
+        bg: "linear-gradient(135deg,#16a34a 0%,#22c55e 50%,#ecfccb 50%)",
+        lines: "repeating-linear-gradient(90deg, rgba(255,255,255,0.6), rgba(255,255,255,0.6) 2px, transparent 2px, transparent 12px)"
+      }
+    };
+
+    const baseUrl = `${window.location.origin}${window.location.pathname}`;
+
+    const defaultState = () => ({
+      name: "Tournoi Poules",
+      sport: "badminton",
+      doubleRound: false,
+      pools: [
+        { id: "A", name: "Poule A", players: [], matches: [], doubleRound: false },
+        { id: "B", name: "Poule B", players: [], matches: [], doubleRound: false }
+      ],
+      freePlayers: []
+    });
+
+    const ensureDoc = async () => {
+      const existing = await getDoc(docRef);
+      if (!existing.exists()) {
+        await setDoc(docRef, defaultState());
+      }
+    };
+
+    const persist = async (data) => {
+      await updateDoc(docRef, data);
+    };
+
+    const stepLabels = {
+      1: "Importer les élèves",
+      2: "Définir les poules et le sport",
+      3: "Affecter les élèves",
+      4: "Générer les matchs"
+    };
+
+    const applyStepVisibility = () => {
+      document.querySelectorAll("[data-step]").forEach((el) => {
+        el.classList.toggle("hidden", Number(el.dataset.step) !== currentStep);
+      });
+      const stepTitle = document.getElementById("step-title");
+      if (stepTitle) stepTitle.innerText = stepLabels[currentStep] || "";
+      const stepCounter = document.getElementById("step-counter");
+      if (stepCounter) stepCounter.innerText = `Étape ${currentStep}/${totalSteps}`;
+      const btnPrev = document.getElementById("step-prev");
+      const btnNext = document.getElementById("step-next");
+      if (btnPrev) btnPrev.disabled = currentStep === 1;
+      if (btnNext) btnNext.disabled = currentStep === totalSteps;
+    };
+
+    window.changeStep = (delta) => {
+      currentStep = Math.max(1, Math.min(totalSteps, currentStep + delta));
+      applyStepVisibility();
+    };
+
+    const render = () => {
+      lucide.createIcons();
+      const header = document.getElementById("main-header");
+      if (header) header.classList.toggle("hidden", role !== "admin");
+      document.getElementById("tour-id").innerText = tournamentId;
+      document.getElementById("role-label").innerText = role === "admin" ? "Prof" : "Élève";
+      const sessionEl = document.getElementById("session-id");
+      if (sessionEl) sessionEl.innerText = sessionId || "-";
+      const adminLink = `?t=${tournamentId}&role=admin${sessionId ? `&s=${sessionId}` : ""}`;
+      document.getElementById("link-admin").href = adminLink;
+      document.getElementById("link-admin").innerText = adminLink;
+      const headerQr = document.getElementById("header-qr");
+      renderQr(headerQr, playerLinkBase());
+      const poolCountInput = document.getElementById("pool-count");
+      if (poolCountInput) poolCountInput.value = state.pools.length;
+      if (!state.sport) state.sport = "badminton";
+      const addSelect = document.getElementById("add-pool-select");
+      const poolOptions = `<option value="none">Non affecté</option>${state.pools.map(p => `<option value="${p.id}">${p.name}</option>`).join("")}`;
+      if (addSelect) addSelect.innerHTML = poolOptions;
+      const importSelect = document.getElementById("import-pool-select");
+      if (importSelect) importSelect.innerHTML = poolOptions;
+      refreshSportChoice();
+      if (role === "admin") renderAdmin();
+      else renderPlayer();
+      applyStepVisibility();
+      if (role === "admin" && modalOpenPoolId && !document.getElementById("pool-modal")?.classList.contains("hidden")) {
+        window.openPoolModal(modalOpenPoolId);
+      }
+    };
+
+    const renderAdmin = () => {
+      document.getElementById("screen-admin").classList.remove("hidden");
+      const freeList = document.getElementById("free-list");
+      freeList.innerHTML = "";
+      state.freePlayers.forEach((p) => {
+        const li = document.createElement("li");
+        li.className = "px-3 py-2 rounded-lg bg-white border border-slate-200 flex items-center gap-2 shadow-sm cursor-grab";
+        li.setAttribute("draggable", "true");
+        li.dataset.playerId = p.id;
+        li.addEventListener("dragstart", handleDragStart);
+        const selectId = `assign-${p.id}`;
+        li.innerHTML = `
+          <span class="font-bold flex-1">${p.name}</span>
+          <select id="${selectId}" class="px-2 py-1 border rounded-lg text-sm">
+            ${state.pools.map(pool => `<option value="${pool.id}">${pool.name}</option>`).join("")}
+          </select>
+          <button class="px-3 py-1 bg-green-600 text-white text-xs font-bold rounded-lg" onclick="assignToPool('${p.id}', document.getElementById('${selectId}').value)">Affecter</button>
+          <button class="px-2 py-1 text-red-500 text-xs font-bold" onclick="removeFreePlayer('${p.id}')">X</button>
+        `;
+        freeList.appendChild(li);
+      });
+
+      const poolsWrap = document.getElementById("pools-wrap");
+      poolsWrap.innerHTML = "";
+      state.pools.forEach((pool) => {
+        const card = document.createElement("div");
+        const playerLinkUrl = playerLink(pool.id);
+        card.className = "bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3";
+        card.innerHTML = `
+          <div class="flex justify-between items-center">
+            <div>
+              <div class="text-xs uppercase text-slate-400 font-bold">Poule</div>
+              <div class="text-xl font-black">${pool.name}</div>
+              <div class="text-[11px] text-slate-500 mt-1">Match retour : <span class="font-bold ${pool.doubleRound ? "text-green-600" : "text-slate-600"}">${pool.doubleRound ? "Oui" : "Non"}</span></div>
+            </div>
+            <div class="flex items-center gap-2">
+              <button class="px-3 py-1 rounded-lg text-xs font-bold border ${pool.doubleRound ? "bg-green-50 text-green-700 border-green-200" : "bg-slate-50 text-slate-600 border-slate-200"}" onclick="togglePoolDoubleRound('${pool.id}')">Aller-retour ${pool.doubleRound ? "ON" : "OFF"}</button>
+              <span class="text-sm text-slate-500">${pool.players.length} joueurs</span>
+            </div>
+          </div>
+          <div class="flex items-center gap-3">
+            <div class="w-28 h-16 rounded-xl border border-slate-200 overflow-hidden relative" id="sport-court-${pool.id}">
+              <div class="absolute inset-0 opacity-90" data-court-bg></div>
+              <div class="absolute inset-[6px] rounded-lg border-2 border-white/70" data-court-lines></div>
+              <div class="absolute bottom-1 right-2 text-[11px] font-black text-white drop-shadow" data-court-label></div>
+            </div>
+            <div class="flex flex-wrap gap-2 flex-1 min-h-[48px] bg-slate-50 border border-dashed border-slate-200 rounded-xl p-2" data-drop-zone="${pool.id}">
+              ${pool.players.map(p => `<span class="px-2 py-1 bg-slate-100 rounded-full text-sm font-bold flex items-center gap-2 border border-slate-200">${p.name}<button class="text-red-500 text-xs" title="Retirer" onclick="removeFromPool('${pool.id}','${p.id}')">✕</button></span>`).join("") || '<span class="text-slate-400 text-sm">Glissez un joueur ici</span>'}
+            </div>
+          </div>
+          <div class="text-xs text-slate-500">Le lien, les matchs et le classement seront visibles plus tard.</div>
+        `;
+        poolsWrap.appendChild(card);
+        const dropZone = card.querySelector(`[data-drop-zone="${pool.id}"]`);
+        if (dropZone) {
+          dropZone.addEventListener("dragover", handleDragOver);
+          dropZone.addEventListener("dragleave", handleDragLeave);
+          dropZone.addEventListener("drop", handleDrop);
+        }
+        const theme = sportThemes[state.sport] || sportThemes.badminton;
+        const court = card.querySelector(`#sport-court-${pool.id}`);
+        if (court) {
+          const bg = court.querySelector("[data-court-bg]");
+          const lines = court.querySelector("[data-court-lines]");
+          const label = court.querySelector("[data-court-label]");
+          if (bg) bg.style.background = theme.bg;
+          if (lines) lines.style.backgroundImage = theme.lines;
+          if (label) label.innerText = theme.label;
+        }
+      });
+
+      const summaryWrap = document.getElementById("pools-summary");
+      if (summaryWrap) {
+        summaryWrap.innerHTML = "";
+        state.pools.forEach((pool) => {
+          const card = document.createElement("div");
+          const playerLinkUrl = playerLink(pool.id);
+          card.className = "bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3 cursor-pointer hover:border-green-400";
+          card.onclick = () => window.openPoolModal(pool.id);
+          card.innerHTML = `
+            <div class="flex justify-between items-center">
+              <div>
+                <div class="text-xs uppercase text-slate-400 font-bold">Poule</div>
+                <div class="text-xl font-black">${pool.name}</div>
+                <div class="text-[11px] text-slate-500 mt-1">Match retour : <span class="font-bold ${pool.doubleRound ? "text-green-600" : "text-slate-600"}">${pool.doubleRound ? "Oui" : "Non"}</span></div>
+              </div>
+              <span class="text-sm text-slate-500">${pool.players.length} joueurs</span>
+            </div>
+            <div class="flex items-center gap-3">
+              <div class="w-28 h-16 rounded-xl border border-slate-200 overflow-hidden relative" id="sport-court-summary-${pool.id}">
+                <div class="absolute inset-0 opacity-90" data-court-bg></div>
+                <div class="absolute inset-[6px] rounded-lg border-2 border-white/70" data-court-lines></div>
+                <div class="absolute bottom-1 right-2 text-[11px] font-black text-white drop-shadow" data-court-label></div>
+              </div>
+              <div class="flex flex-wrap gap-1 flex-1 text-xs">
+                ${pool.players.map(p => `<span class="px-2 py-1 bg-slate-100 rounded-full font-bold border border-slate-200">${p.name}</span>`).join("") || '<span class="text-slate-400 text-xs">Aucun joueur</span>'}
+              </div>
+            </div>
+            <div class="text-[11px] text-slate-500">Cliquer pour voir les matchs, QR et classement.</div>
+          `;
+          summaryWrap.appendChild(card);
+          const theme = sportThemes[state.sport] || sportThemes.badminton;
+          const court = card.querySelector(`#sport-court-summary-${pool.id}`);
+          if (court) {
+            const bg = court.querySelector("[data-court-bg]");
+            const lines = court.querySelector("[data-court-lines]");
+            const label = court.querySelector("[data-court-label]");
+            if (bg) bg.style.background = theme.bg;
+            if (lines) lines.style.backgroundImage = theme.lines;
+            if (label) label.innerText = theme.label;
+          }
+          const qrContainer = card.querySelector(`#qr-summary-${pool.id}`);
+          if (qrContainer) qrContainer.remove();
+        });
+      }
+    };
+
+    const playerLink = (pool) => `${baseUrl}?t=${tournamentId}&role=player${sessionId ? `&s=${sessionId}` : ""}${pool ? `&pool=${pool}` : ""}`;
+    const playerLinkBase = () => `${baseUrl}?t=${tournamentId}&role=player${sessionId ? `&s=${sessionId}` : ""}`;
+
+    const renderQr = (container, url) => {
+      if (!container) return;
+      container.innerHTML = "";
+      // QRCode lib writes into provided element
+      // eslint-disable-next-line no-undef
+      new QRCode(container, { text: url, width: 96, height: 96 });
+    };
+
+    const renderPlayer = () => {
+      document.getElementById("screen-player").classList.remove("hidden");
+      const pool = poolId ? state.pools.find(p => p.id === poolId) : null;
+      const chooseBox = document.getElementById("pool-choose");
+      const poolContent = document.getElementById("pool-content");
+      if (!pool) {
+        if (chooseBox) {
+          chooseBox.classList.remove("hidden");
+          const list = document.getElementById("pool-choose-list");
+          list.innerHTML = state.pools.map(p => `<a class="px-3 py-2 rounded-xl border border-slate-200 bg-white shadow-sm font-bold text-sm block hover:border-green-500" href="${playerLink(p.id)}">${p.name}</a>`).join("") || "<div class='text-slate-500 text-sm'>Aucune poule disponible.</div>";
+        }
+        if (poolContent) poolContent.classList.add("hidden");
+        return;
+      }
+      if (chooseBox) chooseBox.classList.add("hidden");
+      if (poolContent) poolContent.classList.remove("hidden");
+      document.getElementById("pool-name").innerText = pool?.name || "Poule";
+      document.getElementById("pool-tag").innerText = pool?.id || poolId || "A";
+      const theme = sportThemes[state.sport] || sportThemes.badminton;
+      const playerCourt = document.getElementById("player-court");
+      if (playerCourt) {
+        const bg = playerCourt.querySelector("[data-court-bg]");
+        const lines = playerCourt.querySelector("[data-court-lines]");
+        const label = playerCourt.querySelector("[data-court-label]");
+        if (bg) bg.style.background = theme.bg;
+        if (lines) lines.style.backgroundImage = theme.lines;
+        if (label) label.innerText = theme.label;
+      }
+      const sportLabel = document.getElementById("sport-label");
+      if (sportLabel) sportLabel.innerText = theme.label;
+      const playersBox = document.getElementById("pool-players");
+      playersBox.innerHTML = pool.players.map(p => `<div class="px-3 py-2 rounded-xl bg-slate-100 text-sm font-bold border border-slate-200">${p.name}</div>`).join("") || "<div class='text-slate-500 text-sm'>Aucun joueur</div>";
+      const matchesBox = document.getElementById("pool-matches");
+      matchesBox.innerHTML = pool.matches.map(m => `
+        <div class="bg-white border border-slate-200 rounded-xl p-3 flex items-center justify-between shadow-sm">
+          <div>
+            <div class="font-bold">${getPlayerName(pool,m.p1)} <span class="text-slate-400 text-xs">vs</span> ${getPlayerName(pool,m.p2)}</div>
+            <div class="text-xs text-slate-500">Match ${m.id}</div>
+          </div>
+          <div class="flex items-center gap-2">
+            <input type="number" class="w-14 px-2 py-1 border rounded-lg text-center" value="${m.s1 ?? ""}" onchange="scoreInput('${pool.id}','${m.id}',1,this.value)">
+            <span class="font-bold">-</span>
+            <input type="number" class="w-14 px-2 py-1 border rounded-lg text-center" value="${m.s2 ?? ""}" onchange="scoreInput('${pool.id}','${m.id}',2,this.value)">
+          </div>
+        </div>
+      `).join("") || "<div class='text-slate-500 text-sm'>Aucun match. Demandez à l'enseignant de générer les matchs.</div>";
+      const standingsBox = document.getElementById("pool-standings");
+      if (standingsBox) {
+        const standings = computeStandings(pool);
+        standingsBox.innerHTML = standings.map((s, idx) => `
+          <tr>
+            <td class="px-3 py-2 font-bold text-slate-500">${idx + 1}</td>
+            <td class="px-3 py-2 font-bold">${s.name}</td>
+            <td class="px-3 py-2 text-center font-bold text-slate-800">${s.points}</td>
+            <td class="px-3 py-2 text-center text-slate-700">${s.wins}</td>
+            <td class="px-3 py-2 text-center ${s.diff >= 0 ? "text-green-600" : "text-red-500"}">${s.diff >= 0 ? "+" : ""}${s.diff}</td>
+          </tr>
+        `).join("") || `<tr><td colspan="5" class="px-3 py-2 text-sm text-slate-400">Saisissez des scores pour voir le classement</td></tr>`;
+      }
+    };
+
+    const getPlayerName = (pool, id) => pool.players.find(p => p.id === id)?.name || "Inconnu";
+
+    const computeStandings = (pool) => {
+      const stats = {};
+      (pool.players || []).forEach((p) => {
+        stats[p.id] = { id: p.id, name: p.name, played: 0, wins: 0, losses: 0, points: 0, diff: 0 };
+      });
+      (pool.matches || []).forEach((m) => {
+        const s1 = Number.isFinite(m.s1) ? m.s1 : null;
+        const s2 = Number.isFinite(m.s2) ? m.s2 : null;
+        if (s1 === null || s2 === null) return;
+        const p1 = stats[m.p1];
+        const p2 = stats[m.p2];
+        if (!p1 || !p2) return;
+        p1.played += 1; p2.played += 1;
+        p1.diff += s1 - s2; p2.diff += s2 - s1;
+        if (s1 > s2) { p1.wins += 1; p2.losses += 1; p1.points += 3; }
+        else if (s2 > s1) { p2.wins += 1; p1.losses += 1; p2.points += 3; }
+        else { p1.points += 1; p2.points += 1; }
+      });
+      return Object.values(stats).sort((a, b) => b.points - a.points || b.diff - a.diff || a.name.localeCompare(b.name));
+    };
+
+    const refreshSportChoice = () => {
+      const buttons = document.querySelectorAll("[data-sport]");
+      buttons.forEach((btn) => {
+        const isActive = btn.dataset.sport === state.sport;
+        btn.className = `px-3 py-2 rounded-xl border font-bold text-sm flex items-center gap-2 ${isActive ? "border-green-600 bg-green-50 text-green-700" : "border-slate-200 bg-white text-slate-600"}`;
+      });
+      const preview = document.getElementById("sport-court");
+      if (preview) {
+        const theme = sportThemes[state.sport] || sportThemes.badminton;
+        const bg = preview.querySelector("[data-court-bg]");
+        const lines = preview.querySelector("[data-court-lines]");
+        const label = preview.querySelector("[data-court-label]");
+        if (bg) bg.style.background = theme.bg;
+        if (lines) lines.style.backgroundImage = theme.lines;
+        if (label) label.innerText = theme.label;
+      }
+    };
+
+    // Admin actions
+    const addPlayersBulk = async (names, targetPool) => {
+      const sanitized = names.map(n => n.trim()).filter(Boolean);
+      if (!sanitized.length) return;
+      const newPlayers = sanitized.map((name) => ({ id: crypto.randomUUID(), name }));
+      if (targetPool && targetPool !== "none") {
+        state.pools = state.pools.map((pool) => {
+          if (pool.id !== targetPool) return pool;
+          return { ...pool, players: [...pool.players, ...newPlayers], matches: [] };
+        });
+        await persist({ pools: state.pools });
+      } else {
+        state.freePlayers = [...state.freePlayers, ...newPlayers];
+        await persist({ freePlayers: state.freePlayers });
+      }
+    };
+
+    window.addPlayer = async () => {
+      const input = document.getElementById("player-input");
+      const targetPool = document.getElementById("add-pool-select")?.value || "none";
+      const name = input.value.trim();
+      if (!name) return;
+      await addPlayersBulk([name], targetPool);
+      input.value = "";
+    };
+
+    const setImportStatus = (msg, type = "info") => {
+      const el = document.getElementById("import-status");
+      if (!el) return;
+      const color = type === "error" ? "text-red-600" : "text-green-600";
+      el.className = `text-xs font-bold ${color}`;
+      el.innerText = msg;
+    };
+
+    const parseNames = (text) => {
+      const names = text.split(/\r?\n/).map(line => {
+        const trimmed = line.replace("\ufeff", "").trim();
+        if (!trimmed) return "";
+        const cells = trimmed.split(/[\t;,]/).map(c => c.replace(/^"+|"+$/g, "").trim());
+        return cells[0] || "";
+      }).filter(Boolean);
+      if (names.length && names[0].toLowerCase() === "nom") names.shift();
+      return names;
+    };
+
+    window.importPlayersText = async () => {
+      const textarea = document.getElementById("import-text");
+      const targetPool = document.getElementById("import-pool-select")?.value || "none";
+      const names = parseNames(textarea.value || "");
+      if (!names.length) {
+        setImportStatus("Aucun nom trouvé. Vérifiez le format (colonne Nom).", "error");
+        return;
+      }
+      await addPlayersBulk(names, targetPool);
+      textarea.value = "";
+      setImportStatus(`${names.length} élèves importés.`);
+    };
+
+    window.importPlayersFile = (input) => {
+      const file = input.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = async (e) => {
+        const text = e.target.result || "";
+        const names = parseNames(text.toString());
+        if (!names.length) {
+          setImportStatus("Aucun nom trouvé. Assurez-vous d'exporter en CSV/TXT avec une colonne Nom.", "error");
+        } else {
+          const targetPool = document.getElementById("import-pool-select")?.value || "none";
+          await addPlayersBulk(names, targetPool);
+          setImportStatus(`${names.length} élèves importés.`);
+        }
+        input.value = "";
+      };
+      reader.readAsText(file);
+    };
+
+    const handleDragStart = (ev) => {
+      ev.dataTransfer.setData("text/plain", ev.target.dataset.playerId || "");
+      ev.dataTransfer.effectAllowed = "move";
+    };
+
+    const handleDragOver = (ev) => {
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = "move";
+      ev.currentTarget.classList.add("ring-2", "ring-green-400");
+    };
+
+    const handleDragLeave = (ev) => {
+      ev.currentTarget.classList.remove("ring-2", "ring-green-400");
+    };
+
+    const handleDrop = async (ev) => {
+      ev.preventDefault();
+      const playerId = ev.dataTransfer.getData("text/plain");
+      const poolId = ev.currentTarget.dataset.dropZone;
+      ev.currentTarget.classList.remove("ring-2", "ring-green-400");
+      if (playerId && poolId) {
+        await assignToPool(playerId, poolId);
+      }
+    };
+
+    window.openPoolModal = (poolId) => {
+      const modal = document.getElementById("pool-modal");
+      if (!modal) return;
+      const pool = state.pools.find(p => p.id === poolId);
+      if (!pool) return;
+      modalOpenPoolId = poolId;
+      const theme = sportThemes[state.sport] || sportThemes.badminton;
+      document.getElementById("modal-pool-name").innerText = pool.name;
+      document.getElementById("modal-pool-info").innerText = `${pool.players.length} joueurs • Aller-retour ${pool.doubleRound ? "Oui" : "Non"}`;
+      const modalCourt = document.getElementById("modal-court");
+      if (modalCourt) {
+        const bg = modalCourt.querySelector("[data-court-bg]");
+        const lines = modalCourt.querySelector("[data-court-lines]");
+        const label = modalCourt.querySelector("[data-court-label]");
+        if (bg) bg.style.background = theme.bg;
+        if (lines) lines.style.backgroundImage = theme.lines;
+        if (label) label.innerText = theme.label;
+      }
+      const linkEl = document.getElementById("modal-link");
+      if (linkEl) linkEl.innerText = playerLink(pool.id);
+      const playerList = document.getElementById("modal-players");
+      if (playerList) {
+        playerList.innerHTML = pool.players.map(p => `<span class="px-2 py-1 bg-slate-100 rounded-full text-sm font-bold border border-slate-200">${p.name}</span>`).join("") || '<span class="text-slate-400 text-sm">Aucun joueur</span>';
+      }
+      const matchList = document.getElementById("modal-matches");
+      if (matchList) {
+        matchList.innerHTML = pool.matches.map(m => `
+          <div class="flex items-center justify-between px-3 py-2 bg-slate-50 rounded-lg border border-slate-200">
+            <div class="font-bold text-sm">${getPlayerName(pool, m.p1)} <span class="text-slate-400 text-xs">vs</span> ${getPlayerName(pool, m.p2)}</div>
+            <div class="flex items-center gap-2">
+              <input type="number" class="w-12 px-2 py-1 border rounded-lg text-center" value="${m.s1 ?? ""}" onchange="scoreInput('${pool.id}','${m.id}',1,this.value)">
+              <span class="font-bold">-</span>
+              <input type="number" class="w-12 px-2 py-1 border rounded-lg text-center" value="${m.s2 ?? ""}" onchange="scoreInput('${pool.id}','${m.id}',2,this.value)">
+            </div>
+          </div>
+        `).join("") || '<div class="text-slate-400 text-sm">Aucun match. Cliquez sur "Générer" pour créer la liste.</div>';
+      }
+      const standingsBody = document.getElementById("modal-standings");
+      if (standingsBody) {
+        const standings = computeStandings(pool);
+        standingsBody.innerHTML = standings.map((s, idx) => `
+          <tr>
+            <td class="px-3 py-2 font-bold text-slate-500">${idx + 1}</td>
+            <td class="px-3 py-2 font-bold">${s.name}</td>
+            <td class="px-3 py-2 text-center font-bold text-slate-800">${s.points}</td>
+            <td class="px-3 py-2 text-center text-slate-700">${s.wins}</td>
+            <td class="px-3 py-2 text-center ${s.diff >= 0 ? "text-green-600" : "text-red-500"}">${s.diff >= 0 ? "+" : ""}${s.diff}</td>
+          </tr>
+        `).join("") || `<tr><td colspan="5" class="px-3 py-2 text-sm text-slate-400">Saisissez des scores pour voir le classement</td></tr>`;
+      }
+      modal.classList.remove("hidden");
+    };
+
+    window.closePoolModal = () => {
+      const modal = document.getElementById("pool-modal");
+      if (modal) modal.classList.add("hidden");
+      modalOpenPoolId = null;
+    };
+
+    const shuffleArray = (arr) => {
+      const a = [...arr];
+      for (let i = a.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [a[i], a[j]] = [a[j], a[i]];
+      }
+      return a;
+    };
+
+    const spreadMatches = (matches) => {
+      const pool = [...matches];
+      const ordered = [];
+      while (pool.length) {
+        if (!ordered.length) {
+          ordered.push(pool.shift());
+          continue;
+        }
+        const last = ordered[ordered.length - 1];
+        const idx = pool.findIndex(m => m.p1 !== last.p1 && m.p1 !== last.p2 && m.p2 !== last.p1 && m.p2 !== last.p2);
+        if (idx === -1) {
+          // No safe match, fallback to next available to avoid deadlock
+          ordered.push(pool.shift());
+        } else {
+          ordered.push(pool.splice(idx, 1)[0]);
+        }
+      }
+      return ordered;
+    };
+
+    window.resetImportForm = () => {
+      const textarea = document.getElementById("import-text");
+      const fileInput = document.getElementById("import-file");
+      if (textarea) textarea.value = "";
+      if (fileInput) fileInput.value = "";
+      setImportStatus("Import réinitialisé.", "info");
+    };
+
+    window.resetPlayers = async () => {
+      state.freePlayers = [];
+      state.pools = state.pools.map((pool) => ({ ...pool, players: [], matches: [] }));
+      await persist({ freePlayers: state.freePlayers, pools: state.pools });
+      setImportStatus("Tous les élèves et affectations ont été vidés.", "info");
+      renderAdmin();
+    };
+
+    window.removeFreePlayer = async (id) => {
+      state.freePlayers = state.freePlayers.filter(p => p.id !== id);
+      await persist({ freePlayers: state.freePlayers });
+    };
+
+    window.assignToPool = async (playerId, poolId) => {
+      const player = state.freePlayers.find(p => p.id === playerId);
+      if (!player) return;
+      const pools = state.pools.map((pool) => {
+        if (pool.id !== poolId) return pool;
+        return { ...pool, players: [...pool.players, player], matches: [] };
+      });
+      state = { ...state, pools, freePlayers: state.freePlayers.filter(p => p.id !== playerId) };
+      await persist({ pools, freePlayers: state.freePlayers });
+    };
+
+    window.removeFromPool = async (poolId, playerId) => {
+      const pools = state.pools.map((pool) => {
+        if (pool.id !== poolId) return pool;
+        const player = pool.players.find(p => p.id === playerId);
+        const players = pool.players.filter(p => p.id !== playerId);
+        if (player) state.freePlayers = [...state.freePlayers, player];
+        return { ...pool, players, matches: [] };
+      });
+      state = { ...state, pools };
+      await persist({ pools, freePlayers: state.freePlayers });
+    };
+
+    window.setPoolCount = async (count) => {
+      const num = Math.max(1, Math.min(12, parseInt(count, 10) || 1));
+      const pools = [];
+      let freed = [];
+      for (let i = 0; i < num; i++) {
+        const existing = state.pools[i];
+        pools.push(existing || { id: poolNames[i], name: `Poule ${poolNames[i]}`, players: [], matches: [], doubleRound: false });
+      }
+      if (num < state.pools.length) {
+        const dropped = state.pools.slice(num);
+        dropped.forEach((p) => freed = [...freed, ...p.players]);
+        state.freePlayers = [...state.freePlayers, ...freed];
+      }
+      state.pools = pools;
+      await persist({ pools, freePlayers: state.freePlayers });
+    };
+
+    window.setSport = async (sport) => {
+      if (!sportThemes[sport]) return;
+      state.sport = sport;
+      await persist({ sport });
+      refreshSportChoice();
+      renderAdmin();
+    };
+
+    window.togglePoolDoubleRound = async (poolId) => {
+      state.pools = state.pools.map((pool) => {
+        if (pool.id !== poolId) return pool;
+        return { ...pool, doubleRound: !pool.doubleRound, matches: [] };
+      });
+      await persist({ pools: state.pools });
+      renderAdmin();
+    };
+
+    const distributePlayers = () => {
+      const pools = state.pools.map(p => ({ ...p, players: [] }));
+      state.freePlayers.forEach((p, idx) => {
+        const target = pools[idx % pools.length];
+        target.players.push(p);
+      });
+      return pools;
+    };
+
+    window.autoDistribute = async () => {
+      const pools = distributePlayers().map(p => ({ ...p, matches: [] }));
+      state.pools = pools;
+      await persist({ pools });
+    };
+
+    window.generateMatches = async () => {
+      const pools = state.pools.map((pool) => {
+        const matches = [];
+        for (let i = 0; i < pool.players.length; i++) {
+          for (let j = i + 1; j < pool.players.length; j++) {
+            const baseId = `${pool.id}-${i}-${j}`;
+            const dr = pool.doubleRound ?? false;
+            matches.push({
+              id: `${baseId}-A`,
+              p1: pool.players[i].id,
+              p2: pool.players[j].id,
+              s1: null,
+              s2: null
+            });
+            if (dr) {
+              matches.push({
+                id: `${baseId}-B`,
+                p1: pool.players[j].id,
+                p2: pool.players[i].id,
+                s1: null,
+                s2: null
+              });
+            }
+          }
+        }
+        const mixed = spreadMatches(shuffleArray(matches));
+        return { ...pool, matches: mixed };
+      });
+      state.pools = pools;
+      await persist({ pools });
+    };
+
+    window.scoreInput = async (poolId, matchId, side, val) => {
+      const pools = state.pools.map((pool) => {
+        if (pool.id !== poolId) return pool;
+        const matches = pool.matches.map((m) => {
+          if (m.id !== matchId) return m;
+          const score = val === "" ? null : parseInt(val, 10);
+          return side === 1 ? { ...m, s1: score } : { ...m, s2: score };
+        });
+        return { ...pool, matches };
+      });
+      state.pools = pools;
+      await persist({ pools });
+    };
+
+    signInAnonymously(auth).then(() => {
+      if (role === "admin") ensureDoc();
+    });
+    onSnapshot(docRef, (snap) => {
+      const data = snap.exists() ? snap.data() : defaultState();
+      if (!data.sport) data.sport = "badminton";
+      if (!data.pools) data.pools = [];
+      if (!data.freePlayers) data.freePlayers = [];
+      if (typeof data.doubleRound !== "boolean") data.doubleRound = false;
+      data.pools = data.pools.map((p, idx) => ({
+        id: p.id || poolNames[idx] || `P${idx + 1}`,
+        name: p.name || `Poule ${p.id || poolNames[idx] || idx + 1}`,
+        players: p.players || [],
+        matches: p.matches || [],
+        doubleRound: typeof p.doubleRound === "boolean" ? p.doubleRound : false
+      }));
+      state = data;
+      render();
+    });
+  </script>
+</head>
+<body class="min-h-screen bg-gradient-to-br from-slate-50 to-slate-100 text-slate-900">
+  <div class="max-w-6xl mx-auto p-4 space-y-6">
+    <header id="main-header" class="flex flex-col md:flex-row justify-between gap-3 items-start md:items-center bg-white border border-slate-200 rounded-2xl shadow-sm p-4 sticky top-2 z-30 hidden">
+      <div class="flex items-center gap-3">
+        <img src="AFM_TELETHON.png" alt="AFM Téléthon" class="h-12 w-auto drop-shadow">
+        <div>
+          <div class="text-xs uppercase text-slate-400 font-bold">Code tournoi</div>
+          <div class="text-2xl font-black" id="tour-id">...</div>
+          <div class="text-sm text-slate-500">Role: <span id="role-label" class="font-bold uppercase">...</span></div>
+          <div class="text-[11px] text-slate-500">Session: <span id="session-id" class="font-mono font-bold">${sessionId || "-"}</span></div>
+        </div>
+      </div>
+      <div class="flex flex-wrap gap-3 items-center text-xs">
+        <div class="flex items-center gap-2">
+          <a id="link-admin" class="px-3 py-2 bg-slate-900 text-white rounded-xl font-bold" href="#">Lien Prof</a>
+        </div>
+        <div class="flex items-center gap-2">
+          <div class="text-[11px] font-bold text-slate-500">QR général élèves</div>
+          <div id="header-qr" class="bg-white border border-slate-200 rounded-xl p-2"></div>
+        </div>
+      </div>
+    </header>
+
+    <section id="screen-admin" class="hidden space-y-6">
+        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm flex items-center justify-between">
+          <div>
+            <div id="step-counter" class="text-xs uppercase font-black text-slate-400">Étape 1/4</div>
+            <div id="step-title" class="text-lg font-black text-slate-800">Importer les élèves</div>
+          </div>
+        <div class="flex gap-2">
+          <button id="step-prev" onclick="changeStep(-1)" class="px-3 py-2 rounded-xl border border-slate-200 text-sm font-bold text-slate-600 disabled:opacity-40 disabled:cursor-not-allowed"><i data-lucide="arrow-left" class="w-4 h-4"></i></button>
+          <button id="step-next" onclick="changeStep(1)" class="px-3 py-2 rounded-xl border border-slate-200 text-sm font-bold text-slate-600 disabled:opacity-40 disabled:cursor-not-allowed"><i data-lucide="arrow-right" class="w-4 h-4"></i></button>
+        </div>
+      </div>
+
+      <div data-step="1" class="space-y-4">
+        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-4">
+          <div class="flex items-center gap-2 text-xs uppercase font-black text-slate-400"><span class="w-6 h-6 rounded-full bg-green-600 text-white flex items-center justify-center">1</span> Ajouter / importer les élèves</div>
+          <div class="flex flex-col md:flex-row gap-3 md:items-end">
+            <div class="flex-1">
+              <label class="text-xs uppercase font-bold text-slate-500 mb-1 block">Ajouter un élève</label>
+              <div class="flex gap-2 flex-col sm:flex-row">
+                <input id="player-input" type="text" placeholder="Nom de l'élève" class="w-full px-3 py-2 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-green-500" onkeypress="if(event.key==='Enter'){ event.preventDefault(); addPlayer(); }">
+                <select id="add-pool-select" class="px-3 py-2 rounded-xl border border-slate-300 text-sm min-w-[140px]">
+                  <option value="none">Non affecté</option>
+                </select>
+                <button onclick="addPlayer()" class="px-4 py-2 bg-green-600 text-white font-bold rounded-xl">Ajouter</button>
+              </div>
+              <div class="text-[11px] text-slate-500 mt-1">Choisissez une poule pour ajouter directement l'élève ou laissez “Non affecté”.</div>
+            </div>
+            <div class="text-xs text-slate-500">Passez ensuite à l'étape 3 pour affecter.</div>
+          </div>
+          <div class="bg-white border border-slate-100 rounded-2xl p-3 space-y-2">
+            <div class="text-xs uppercase font-bold text-slate-500">Import depuis Excel/CSV</div>
+                <div class="flex flex-col lg:flex-row gap-4">
+                  <div class="flex-1 space-y-2">
+                    <textarea id="import-text" rows="4" class="w-full px-3 py-2 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-green-500" placeholder="Collez votre colonne de noms (en-tête 'Nom' optionnelle) :&#10;Nom&#10;Alice&#10;Bob&#10;Charlie"></textarea>
+                    <div class="flex gap-2 items-center">
+                      <select id="import-pool-select" class="px-3 py-2 rounded-xl border border-slate-300 text-sm min-w-[160px]">
+                        <option value="none">Non affecté</option>
+                  </select>
+                  <button onclick="importPlayersText()" class="px-4 py-2 bg-indigo-600 text-white font-bold rounded-xl">Importer</button>
+                  <button onclick="resetImportForm()" class="px-3 py-2 bg-slate-100 text-slate-700 font-bold rounded-xl border border-slate-200">Réinitialiser</button>
+                  <span class="text-[11px] text-slate-500">Première colonne uniquement.</span>
+                </div>
+                <div id="import-status" class="text-xs text-green-600 font-bold"></div>
+              </div>
+              <div class="w-full lg:w-64 space-y-2">
+                <input id="import-file" type="file" accept=".csv,.txt" onchange="importPlayersFile(this)" class="w-full text-sm">
+                <div class="text-[11px] text-slate-500">Enregistrez Excel en CSV UTF-8 (colonne Nom) puis importez.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div data-step="2" class="space-y-4 hidden">
+        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-4">
+          <div class="flex items-center gap-2 text-xs uppercase font-black text-slate-400"><span class="w-6 h-6 rounded-full bg-green-600 text-white flex items-center justify-center">2</span> Définir le nombre de poules et le sport</div>
+          <div class="flex flex-col md:flex-row gap-3 md:items-center">
+            <div class="flex items-center gap-2">
+              <label class="text-xs uppercase font-bold text-slate-500">Nb de poules</label>
+              <input id="pool-count" type="number" value="2" min="1" max="12" class="w-20 px-3 py-2 border rounded-xl" onchange="setPoolCount(this.value)">
+              <button onclick="autoDistribute()" class="px-4 py-2 bg-indigo-600 text-white font-bold rounded-xl">Répartir</button>
+            </div>
+            <div class="flex-1 flex flex-col md:flex-row gap-3 items-center">
+              <div class="text-xs uppercase font-bold text-slate-500">Sport</div>
+              <div id="sport-choices" class="flex flex-wrap gap-2">
+                <button data-sport="badminton" onclick="setSport('badminton')" class="px-3 py-2 rounded-xl border font-bold text-sm flex items-center gap-2">Badminton</button>
+                <button data-sport="pingpong" onclick="setSport('pingpong')" class="px-3 py-2 rounded-xl border font-bold text-sm flex items-center gap-2">Tennis de table</button>
+                <button data-sport="volley" onclick="setSport('volley')" class="px-3 py-2 rounded-xl border font-bold text-sm flex items-center gap-2">Volley</button>
+                <button data-sport="foot" onclick="setSport('foot')" class="px-3 py-2 rounded-xl border font-bold text-sm flex items-center gap-2">Foot</button>
+              </div>
+            </div>
+            <div class="flex flex-col gap-2 items-start">
+              <div class="text-xs uppercase font-bold text-slate-500">Match retour par poule</div>
+              <div class="text-[11px] text-slate-500 max-w-xs">Activez/ désactivez ensuite sur chaque poule (étape 3).</div>
+            </div>
+            <div class="flex items-center gap-3">
+              <div class="w-24 h-16 rounded-xl border border-slate-200 overflow-hidden relative" id="sport-court">
+                <div class="absolute inset-0 opacity-90" data-court-bg></div>
+                <div class="absolute inset-[6px] rounded-lg border-2 border-white/70" data-court-lines></div>
+                <div class="absolute bottom-1 right-2 text-[11px] font-black text-white drop-shadow" data-court-label>Sport</div>
+              </div>
+              <div class="text-xs text-slate-500">Le visuel change selon le sport.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div data-step="3" class="space-y-4 hidden">
+        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-4">
+          <div class="flex items-center gap-2 text-xs uppercase font-black text-slate-400"><span class="w-6 h-6 rounded-full bg-green-600 text-white flex items-center justify-center">3</span> Affecter les élèves dans les poules</div>
+          <div class="flex justify-end">
+            <button onclick="resetPlayers()" class="px-4 py-2 bg-red-100 text-red-600 font-bold rounded-xl border border-red-200">Réinitialiser élèves & affectations</button>
+          </div>
+          <div class="grid md:grid-cols-2 gap-4 items-start">
+            <div>
+              <div class="text-xs uppercase text-slate-500 font-bold mb-2">Joueurs non affectés</div>
+              <ul id="free-list" class="space-y-2 bg-slate-50 border border-dashed border-slate-200 rounded-xl p-3 min-h-[120px]"></ul>
+            </div>
+            <div class="space-y-2">
+              <div class="text-xs uppercase text-slate-500 font-bold">Glissez-déposez vers une poule</div>
+              <div id="pools-wrap" class="grid md:grid-cols-2 gap-4"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div data-step="4" class="space-y-4 hidden">
+        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-4">
+          <div class="flex items-center gap-2 text-xs uppercase font-black text-slate-400"><span class="w-6 h-6 rounded-full bg-green-600 text-white flex items-center justify-center">4</span> Générer les matchs</div>
+          <div class="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div class="text-sm text-slate-600">Une fois les élèves affectés, générez les matchs (aller ou aller-retour selon chaque poule).</div>
+            <button onclick="generateMatches()" class="px-5 py-3 bg-slate-900 text-white font-bold rounded-xl shadow-lg">Générer tous les matchs</button>
+          </div>
+          <div class="text-xs text-slate-500">Vous pouvez revenir en arrière pour modifier les affectations puis regénérer.</div>
+          <div class="text-xs text-slate-500">Les liens QR, matchs et classements s'affichent ci-dessous.</div>
+        </div>
+        <div id="pools-summary" class="grid md:grid-cols-2 xl:grid-cols-3 gap-3"></div>
+      </div>
+    </section>
+
+    <section id="screen-player" class="hidden space-y-4">
+      <div id="pool-choose" class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm hidden">
+        <div class="text-lg font-black text-slate-800 mb-2">Choisissez votre poule</div>
+        <div id="pool-choose-list" class="grid grid-cols-1 sm:grid-cols-2 gap-2"></div>
+      </div>
+      <div id="pool-content" class="hidden space-y-4">
+        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
+          <div class="flex items-center gap-3 mb-3">
+            <div class="w-12 h-12 rounded-full bg-gradient-to-br from-indigo-500 to-purple-600 text-white font-black text-xl flex items-center justify-center" id="pool-tag">A</div>
+            <div>
+              <div class="text-xs uppercase text-slate-400 font-bold">Votre poule</div>
+              <div class="text-2xl font-black" id="pool-name">Poule</div>
+            </div>
+            <div class="flex items-center gap-2 ml-auto">
+              <div class="w-20 h-14 rounded-xl border border-slate-200 overflow-hidden relative" id="player-court">
+                <div class="absolute inset-0 opacity-90" data-court-bg></div>
+                <div class="absolute inset-[5px] rounded-lg border-2 border-white/70" data-court-lines></div>
+                <div class="absolute bottom-1 right-2 text-[10px] font-black text-white drop-shadow" data-court-label>Sport</div>
+              </div>
+              <div class="text-xs text-slate-500"><span class="font-bold">Sport : </span><span id="sport-label">-</span></div>
+            </div>
+          </div>
+          <div class="space-y-2">
+            <div class="text-xs uppercase font-bold text-slate-500">Joueurs</div>
+            <div id="pool-players" class="flex flex-wrap gap-2"></div>
+          </div>
+        </div>
+        <div class="space-y-2">
+          <div class="text-xs uppercase font-bold text-slate-500">Matchs de la poule</div>
+          <div id="pool-matches" class="space-y-2"></div>
+        </div>
+        <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+          <div class="px-3 py-2 text-[11px] font-bold text-slate-500 uppercase bg-slate-100 border-b border-slate-200">Classement de la poule</div>
+          <table class="w-full text-sm">
+            <thead class="text-xs text-slate-500 bg-slate-50">
+              <tr><th class="px-3 py-2 text-left">#</th><th class="px-3 py-2 text-left">Joueur</th><th class="px-3 py-2 text-center">Pts</th><th class="px-3 py-2 text-center">V</th><th class="px-3 py-2 text-center">Diff</th></tr>
+            </thead>
+            <tbody id="pool-standings" class="divide-y divide-slate-100"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  <!-- MODAL DETAIL POULE -->
+  <div id="pool-modal" class="hidden fixed inset-0 bg-slate-900/80 z-[90] flex items-center justify-center p-4 backdrop-blur-sm" onclick="closePoolModal()">
+    <div class="bg-white rounded-3xl max-w-3xl w-full shadow-2xl overflow-hidden" onclick="event.stopPropagation()">
+      <div class="flex justify-between items-center p-4 border-b border-slate-200 bg-slate-50">
+        <div>
+          <div id="modal-pool-name" class="text-xl font-black text-slate-800">Poule</div>
+          <div id="modal-pool-info" class="text-xs text-slate-500">...</div>
+        </div>
+        <button onclick="closePoolModal()" class="p-2 rounded-full bg-slate-100 hover:bg-slate-200"><i data-lucide="x" class="w-5 h-5"></i></button>
+      </div>
+      <div class="p-4 space-y-4 max-h-[80vh] overflow-y-auto">
+        <div class="flex items-center gap-3">
+          <div class="w-24 h-16 rounded-xl border border-slate-200 overflow-hidden relative" id="modal-court">
+            <div class="absolute inset-0 opacity-90" data-court-bg></div>
+            <div class="absolute inset-[6px] rounded-lg border-2 border-white/70" data-court-lines></div>
+            <div class="absolute bottom-1 right-2 text-[11px] font-black text-white drop-shadow" data-court-label>Sport</div>
+          </div>
+          <div class="flex-1">
+            <div class="text-xs uppercase font-bold text-slate-500">Lien élève</div>
+            <div id="modal-link" class="font-mono text-[11px] break-all bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">...</div>
+          </div>
+        </div>
+        <div>
+          <div class="text-xs uppercase font-bold text-slate-500 mb-2">Joueurs</div>
+          <div id="modal-players" class="flex flex-wrap gap-2"></div>
+        </div>
+        <div>
+          <div class="text-xs uppercase font-bold text-slate-500 mb-2">Matchs</div>
+          <div id="modal-matches" class="space-y-2"></div>
+        </div>
+        <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+          <div class="px-3 py-2 text-[11px] font-bold text-slate-500 uppercase bg-slate-100 border-b border-slate-200">Classement</div>
+          <table class="w-full text-sm">
+            <thead class="text-xs text-slate-500 bg-slate-50">
+              <tr><th class="px-3 py-2 text-left">#</th><th class="px-3 py-2 text-left">Joueur</th><th class="px-3 py-2 text-center">Pts</th><th class="px-3 py-2 text-center">V</th><th class="px-3 py-2 text-center">Diff</th></tr>
+            </thead>
+            <tbody id="modal-standings" class="divide-y divide-slate-100"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

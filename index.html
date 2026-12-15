@@ -1,0 +1,1372 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>BadSwiss - Tournoi Live</title>
+    <link rel="icon" type="image/png" href="logo.png">
+    
+    <!-- Libraries -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+    
+    <!-- Firebase Setup -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, onSnapshot, setDoc, updateDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // CONFIGURATION FIREBASE (VOS IDENTIFIANTS)
+        const firebaseConfig = {
+          apiKey: "AIzaSyBeRRYhs5qqtCFUy5r0f8fS81y9Vgv6Qn4",
+          authDomain: "ronde-suisse-7d42f.firebaseapp.com",
+          projectId: "ronde-suisse-7d42f",
+          storageBucket: "ronde-suisse-7d42f.firebasestorage.app",
+          messagingSenderId: "642474115702",
+          appId: "1:642474115702:web:db36b2de830ad4b8919557",
+          measurementId: "G-DSX8B370Q7"
+        };
+        
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        const appId = window.__app_id || 'ronde-suisse-v3';
+
+        window.db = db;
+        window.appId = appId;
+        const params = new URLSearchParams(window.location.search);
+        window.tournamentId = params.get('t');
+        window.playerId = params.get('p');
+        window.adminKeyParam = params.get('a') || params.get('admin');
+        window.currentUser = null;
+        window.tournamentData = null;
+        window.docRef = null;
+        window.timerInterval = null;
+        window.pendingAdminKeyUpdate = false;
+        let wakeLock = null;
+
+        const adminStorageKey = (tid) => `adminKey_${tid}`;
+        const storeAdminKey = (tid, key) => { if (tid && key) localStorage.setItem(adminStorageKey(tid), key); };
+        const getStoredAdminKey = (tid) => (tid ? localStorage.getItem(adminStorageKey(tid)) : null);
+        const generateAdminKey = () => 'A-' + Math.random().toString(36).substr(2, 10).toUpperCase();
+
+        function setupInteractionGuards() {
+            document.addEventListener('dblclick', (event) => {
+                event.preventDefault();
+            }, { passive: false });
+            document.documentElement.style.touchAction = 'manipulation';
+        }
+
+        async function requestWakeLock() {
+            if (!('wakeLock' in navigator)) return;
+            try {
+                wakeLock = await navigator.wakeLock.request('screen');
+            } catch (err) {
+                console.warn('Wake Lock unavailable', err);
+            }
+        }
+
+        function setupWakeLock() {
+            if (!('wakeLock' in navigator)) return;
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'visible') {
+                    requestWakeLock();
+                }
+            });
+            requestWakeLock();
+        }
+
+        function setFullscreenButtonState(isFullscreen) {
+            document.querySelectorAll('[data-fullscreen-label]').forEach(el => {
+                el.innerText = isFullscreen ? 'Quitter' : 'Plein écran';
+            });
+        }
+
+        window.toggleFullscreen = async () => {
+            try {
+                if (!document.fullscreenElement) {
+                    await document.documentElement.requestFullscreen();
+                } else {
+                    await document.exitFullscreen();
+                }
+            } catch (err) {
+                console.warn('Impossible de changer le plein écran', err);
+            }
+        };
+
+        function setupFullscreenControls() {
+            document.addEventListener('fullscreenchange', () => {
+                setFullscreenButtonState(!!document.fullscreenElement);
+            });
+            setFullscreenButtonState(!!document.fullscreenElement);
+        }
+
+        async function init() {
+            try { await signInAnonymously(auth); } catch (e) { }
+            onAuthStateChanged(auth, (user) => {
+                if (user) {
+                    window.currentUser = user;
+                    if (window.tournamentId) setupListener(window.tournamentId);
+                    else {
+                        document.getElementById('loading-screen').classList.add('hidden');
+                        document.getElementById('home-screen').classList.remove('hidden');
+                    }
+                }
+            });
+        }
+
+        function setupListener(tid) {
+            window.docRef = doc(db, 'artifacts', window.appId, 'public', 'data', 'tournaments', tid);
+            onSnapshot(window.docRef, (docSnap) => {
+                document.getElementById('loading-screen').classList.add('hidden');
+                if (docSnap.exists()) {
+                    const data = docSnap.data();
+                    if (window.adminKeyParam && data.adminKey && window.adminKeyParam === data.adminKey) {
+                        storeAdminKey(data.id, data.adminKey);
+                        window.adminKeyParam = null;
+                    }
+                    if (!data.adminKey && window.currentUser && data.adminId === window.currentUser.uid && !window.pendingAdminKeyUpdate) {
+                        window.pendingAdminKeyUpdate = true;
+                        const newKey = generateAdminKey();
+                        updateDoc(window.docRef, { adminKey: newKey }).finally(() => { window.pendingAdminKeyUpdate = false; });
+                    }
+                    window.tournamentData = data;
+                    renderApp();
+                } else {
+                    alert("Tournoi introuvable.");
+                    location.reload();
+                }
+            });
+        }
+
+        // --- TIMER SYNC LOGIC ---
+        window.timerOverlayDismissed = false; // Initialize the flag
+
+        // --- TIMER SYNC LOGIC ---
+        function handleTimerSync(timerData) {
+            const display = document.querySelectorAll('.timer-display');
+            const overlay = document.getElementById('timer-overlay');
+            
+            if(!timerData) return;
+
+            if (window.timerInterval) clearInterval(window.timerInterval);
+
+            const updateDisplay = () => {
+                let diff = timerData.timeLeft;
+                if (timerData.isRunning) {
+                    const elapsed = Math.floor((Date.now() - timerData.lastTick) / 1000);
+                    diff = timerData.timeLeft - elapsed;
+                }
+                
+                // FIN DU TEMPS
+                if (diff <= 0) {
+                    diff = 0;
+                    if(timerData.isRunning && !window.timerOverlayDismissed) { // Only show if not dismissed
+                        overlay.classList.remove('hidden');
+                    } else if (!timerData.isRunning) { // If timer stops, reset dismissed flag
+                        overlay.classList.add('hidden');
+                        window.timerOverlayDismissed = false;
+                    }
+                } else {
+                    overlay.classList.add('hidden');
+                    window.timerOverlayDismissed = false; // Reset dismissed flag if time is not zero
+                }
+                
+                const m = Math.floor(diff / 60).toString().padStart(2, '0');
+                const s = (diff % 60).toString().padStart(2, '0');
+                
+                display.forEach(d => {
+                    d.innerText = `${m}:${s}`;
+                    if(diff <= 30 && diff > 0) d.classList.add('text-red-500', 'animate-pulse');
+                    else d.classList.remove('text-red-500', 'animate-pulse');
+                });
+            };
+
+            updateDisplay();
+            if (timerData.isRunning) {
+                window.timerInterval = setInterval(updateDisplay, 1000);
+            } else {
+                overlay.classList.add('hidden');
+                window.timerOverlayDismissed = false; // Ensure dismissed flag is reset if timer is not running
+            }
+        }
+
+        // Function to dismiss the overlay
+        window.dismissTimerOverlay = () => {
+            document.getElementById('timer-overlay').classList.add('hidden');
+            window.timerOverlayDismissed = true;
+        };
+
+        // --- ACTIONS ---
+
+        window.toggleTimer = async () => {
+            const data = window.tournamentData;
+            const timer = data.timer || { timeLeft: 600, isRunning: false, lastTick: Date.now() };
+            if (timer.isRunning) {
+                const elapsed = Math.floor((Date.now() - timer.lastTick) / 1000);
+                timer.timeLeft = Math.max(0, timer.timeLeft - elapsed);
+                timer.isRunning = false;
+            } else {
+                timer.lastTick = Date.now();
+                timer.isRunning = true;
+            }
+            await updateDoc(window.docRef, { timer });
+        };
+
+        window.resetTimer = async (minutes, skipConfirm = false) => {
+            if (!skipConfirm && !confirm(`Remettre le chrono à ${minutes} min ?`)) return;
+            const timer = { timeLeft: minutes * 60, isRunning: false, lastTick: Date.now() };
+            await updateDoc(window.docRef, { timer });
+        };
+
+        window.setCustomTimer = async () => {
+            const minutesStr = prompt("Entrez la durée en minutes :", "10");
+            if (minutesStr) {
+                const minutes = parseInt(minutesStr, 10);
+                if (!isNaN(minutes) && minutes > 0) {
+                    await window.resetTimer(minutes, true);
+                } else {
+                    alert("Veuillez entrer un nombre valide de minutes.");
+                }
+            }
+        };
+
+        window.createTournament = async () => {
+            if (!window.currentUser) return alert("Erreur connexion");
+            const btn = document.getElementById('btn-create');
+            btn.innerHTML = "Création..."; btn.disabled = true;
+            
+            const newId = 'T_' + Math.random().toString(36).substr(2, 6).toUpperCase();
+            const initialData = {
+                id: newId,
+                adminId: window.currentUser.uid,
+                adminKey: generateAdminKey(),
+                players: [],
+                rounds: [],
+                currentRound: 0,
+                nbCourts: 4,
+                currentRotation: 1,
+                status: 'setup',
+                createdAt: Date.now(),
+                timer: { timeLeft: 720, isRunning: false, lastTick: Date.now() }
+            };
+
+            try {
+                await setDoc(doc(db, 'artifacts', window.appId, 'public', 'data', 'tournaments', newId), initialData);
+                window.tournamentId = newId;
+                const newUrl = `${window.location.pathname}?t=${newId}`;
+                window.history.pushState({path: newUrl}, '', newUrl);
+                setupListener(newId);
+            } catch (e) { alert(e.message); btn.disabled = false; }
+        };
+
+        window.updateTournament = async (newData) => { if (window.docRef) await updateDoc(window.docRef, newData); };
+
+        window.addPlayer = async () => {
+            const input = document.getElementById('player-input');
+            const name = input.value.trim();
+            if (!name) return;
+            const newPlayer = { id: 'P'+Date.now(), name: name, active: true };
+            const players = [...(window.tournamentData.players || []), newPlayer];
+            await window.updateTournament({ players });
+            input.value = '';
+        };
+
+        window.togglePlayerStatus = async (pid) => {
+            const players = window.tournamentData.players.map(p => {
+                if(p.id === pid) return { ...p, active: !p.active };
+                return p;
+            });
+            await window.updateTournament({ players });
+        };
+
+        window.removePlayer = async (id) => {
+            if(!confirm('Supprimer définitivement ce joueur ?')) return;
+            const players = window.tournamentData.players.filter(p => p.id !== id);
+            await window.updateTournament({ players });
+        };
+
+        window.fillRandom = async () => {
+            const names = ["Léo", "Tom", "Zoé", "Max", "Eva", "Ben", "Dan", "Mia", "Lou", "Sam", "Jules", "Nina"];
+            const players = window.tournamentData.players || [];
+            const needed = 8 - players.length;
+            if (needed <= 0) return alert("Déjà assez de joueurs pour la démo !");
+            for(let i=0; i<needed; i++) {
+                players.push({ id: 'P'+Math.floor(Math.random()*100000), name: names[Math.floor(Math.random() * names.length)], active: true });
+            }
+            await window.updateTournament({ players });
+        };
+
+        window.updateCourts = async (delta) => {
+            const current = window.tournamentData.nbCourts || 4;
+            let newVal = current + delta;
+            if (newVal < 1) newVal = 1;
+            await window.updateTournament({ nbCourts: newVal });
+        }
+
+        window.copyAdminLink = async () => {
+            const data = window.tournamentData;
+            if (!data || !data.id) return alert("Tournoi non chargé.");
+            if (!data.adminKey) return alert("Clé admin en cours de création, réessayez dans quelques secondes.");
+
+            const url = new URL(window.location.href);
+            url.searchParams.set('t', data.id);
+            url.searchParams.set('a', data.adminKey);
+            url.searchParams.delete('p');
+
+            try {
+                await navigator.clipboard.writeText(url.toString());
+                alert("Lien admin copié dans le presse-papiers.");
+            } catch (e) {
+                alert("Impossible de copier automatiquement. Voici le lien :\n" + url.toString());
+            }
+        };
+
+        window.updateScore = async (matchIdx, playerNum, scoreStr) => {
+            const rounds = [...window.tournamentData.rounds];
+            const round = rounds[window.tournamentData.currentRound - 1];
+            if (!round.matches[matchIdx]) return;
+            if (playerNum === 1) round.matches[matchIdx].s1 = scoreStr;
+            else round.matches[matchIdx].s2 = scoreStr;
+            await window.updateTournament({ rounds });
+        };
+
+        window.submitScore = async () => {
+            const data = window.tournamentData;
+            if (!data || !data.rounds || !data.currentRound) return alert("Aucun match en cours.");
+            const currentRoundObj = data.rounds[data.currentRound - 1];
+            const match = currentRoundObj?.matches?.[window.currentMatchIdx];
+            if (!match) return alert("Aucun match trouvé.");
+            const alreadyLocked = match.s1 !== '' && match.s2 !== '';
+            if (alreadyLocked) {
+                setPlayerScoreLock(true);
+                return alert("Score déjà enregistré. Contactez l'administrateur pour le modifier.");
+            }
+            const s1 = document.getElementById('p-score-1').value;
+            const s2 = document.getElementById('p-score-2').value;
+            if(s1 === '' || s2 === '') return alert("Entrez les scores");
+            const idx = window.currentMatchIdx;
+            try {
+                setPlayerScoreLock(true);
+                await window.updateScore(idx, 1, s1);
+                await window.updateScore(idx, 2, s2);
+                alert("Score envoyé !");
+            } catch (e) {
+                setPlayerScoreLock(false);
+                alert("Impossible d'envoyer le score. Réessayez.");
+            }
+        };
+
+        function calculateRotationLayout(matchesCount, courtsCount) {
+            if (matchesCount === 0) {
+                return { rotations: 1, matchesPerSlice: 0 };
+            }
+            let R = 1;
+            while (Math.ceil(matchesCount / R) > courtsCount) {
+                R++;
+            }
+            return {
+                rotations: R,
+                matchesPerSlice: Math.ceil(matchesCount / R)
+            };
+        }
+
+        window.numpadState = {
+            matchIdx: null,
+            playerNum: null,
+            currentValue: '',
+            mode: 'admin',
+            inputId: null
+        };
+
+        window.openNumpad = function(matchIdx, playerNum, currentScore) {
+            window.numpadState.mode = 'admin';
+            const modal = document.getElementById('numpad-modal');
+            const display = document.getElementById('numpad-display');
+            
+            window.numpadState.matchIdx = matchIdx;
+            window.numpadState.playerNum = playerNum;
+            window.numpadState.currentValue = currentScore.toString();
+            window.numpadState.inputId = null;
+            
+            display.innerText = window.numpadState.currentValue || '0';
+            modal.classList.remove('hidden');
+            lucide.createIcons(); // To render the icons in the numpad
+        }
+
+        window.openPlayerNumpad = function(playerNum) {
+            const inputId = playerNum === 1 ? 'p-score-1' : 'p-score-2';
+            const input = document.getElementById(inputId);
+            if (!input || input.disabled) return;
+            window.numpadState.mode = 'player';
+            window.numpadState.matchIdx = window.currentMatchIdx;
+            window.numpadState.playerNum = playerNum;
+            window.numpadState.inputId = inputId;
+            window.numpadState.currentValue = (input.value || '').toString();
+            
+            const modal = document.getElementById('numpad-modal');
+            const display = document.getElementById('numpad-display');
+            display.innerText = window.numpadState.currentValue || '0';
+            modal.classList.remove('hidden');
+            lucide.createIcons();
+        }
+
+        window.closeNumpad = function() {
+            document.getElementById('numpad-modal').classList.add('hidden');
+        }
+
+        window.numpadDigit = function(digit) {
+            const display = document.getElementById('numpad-display');
+            if (window.numpadState.currentValue === '0' && digit !== '0') {
+                window.numpadState.currentValue = '';
+            }
+            window.numpadState.currentValue += digit;
+            display.innerText = window.numpadState.currentValue;
+        }
+
+        window.numpadBackspace = function() {
+            const display = document.getElementById('numpad-display');
+            window.numpadState.currentValue = window.numpadState.currentValue.slice(0, -1);
+            if (window.numpadState.currentValue === '') {
+                display.innerText = '0';
+            } else {
+                display.innerText = window.numpadState.currentValue;
+            }
+        }
+
+        window.numpadValidate = async function() {
+            const { mode, matchIdx, playerNum, currentValue, inputId } = window.numpadState;
+            if (mode === 'player') {
+                const input = document.getElementById(inputId);
+                if (input) input.value = currentValue;
+                closeNumpad();
+                return;
+            }
+            await window.updateScore(matchIdx, playerNum, currentValue);
+            closeNumpad();
+        }
+
+        function setPlayerScoreLock(isLocked) {
+            const scoreInputs = [document.getElementById('p-score-1'), document.getElementById('p-score-2')];
+            scoreInputs.forEach(input => {
+                if (!input) return;
+                input.disabled = isLocked;
+            });
+            const submitBtn = document.getElementById('p-submit-btn');
+            if (submitBtn) {
+                submitBtn.disabled = isLocked;
+                submitBtn.innerText = isLocked ? 'Score envoyé' : 'Valider le Score';
+            }
+        }
+
+        window.generateRound = async () => {
+            const data = window.tournamentData;
+            const players = [...data.players];
+            const roundNum = (data.currentRound || 0) + 1;
+
+            // Stats
+            const stats = players.map(p => {
+                let wins = 0, points = 0;
+                (data.rounds || []).forEach(r => {
+                    if (r.bye === p.id) { wins++; points+=3; return; }
+                    const m = r.matches.find(m => m.p1 === p.id || m.p2 === p.id);
+                    if (m && m.s1 && m.s2) {
+                        const myS = m.p1 === p.id ? parseInt(m.s1) : parseInt(m.s2);
+                        const opS = m.p1 === p.id ? parseInt(m.s2) : parseInt(m.s1);
+                        if (myS > opS) { wins++; points += 3; }
+                        else if (myS === opS) { points += 1; }
+                    }
+                });
+                return { ...p, wins, points };
+            });
+
+            // Filter Active only for pairing
+            let activePlayers = stats.filter(p => p.active);
+            activePlayers.sort((a, b) => b.points - a.points || Math.random() - 0.5);
+
+            // Pairing
+            const matches = [];
+            let bye = null;
+            if (activePlayers.length % 2 !== 0) {
+                const byePlayer = activePlayers.pop(); 
+                bye = byePlayer.id;
+            }
+            for (let i = 0; i < activePlayers.length; i += 2) {
+                matches.push({ p1: activePlayers[i].id, p2: activePlayers[i+1].id, s1: '', s2: '' });
+            }
+
+            const rounds = [...(data.rounds || []), { matches, bye }];
+            
+            await window.updateTournament({ rounds, currentRound: roundNum, currentRotation: 1, status: 'started' });
+        };
+
+        window.validateRotation = async () => {
+            const data = window.tournamentData;
+            const currentRoundObj = data.rounds[data.currentRound - 1];
+            
+            const layout = calculateRotationLayout(currentRoundObj.matches.length, data.nbCourts);
+            const totalRotations = layout.rotations;
+
+            if (data.currentRotation < totalRotations) {
+                if(confirm("Passer à la rotation suivante ?")) {
+                    await window.updateTournament({ currentRotation: data.currentRotation + 1 });
+                    resetTimer(12);
+                }
+            } else {
+                alert("Dernière rotation. Allez au classement pour générer la suite.");
+            }
+        };
+
+        window.selectSelf = (pid) => {
+            const url = new URL(window.location);
+            url.searchParams.set('p', pid);
+            window.location.href = url.toString();
+        };
+
+        window.openPlayerHistory = (pid) => {
+            const data = window.tournamentData;
+            const player = data.players.find(p => p.id === pid);
+            if (!player) return;
+
+            document.getElementById('hist-p-name').innerText = player.name;
+            const list = document.getElementById('hist-list');
+            list.innerHTML = '';
+            let totalBuchholz = 0;
+
+            (data.rounds || []).forEach((r, idx) => {
+                const roundNum = idx + 1;
+                if (r.bye === pid) {
+                    list.innerHTML += `<div class="flex justify-between items-center bg-yellow-50 p-3 rounded-lg border border-yellow-100 mb-2"><span class="text-xs font-bold text-slate-400">Ronde ${roundNum}</span><span class="font-bold text-yellow-700">EXEMPT (Bye)</span><span class="bg-green-100 text-green-700 px-2 py-1 rounded text-xs font-bold">+3 Pts</span></div>`;
+                    return;
+                }
+                const m = r.matches.find(m => m.p1 === pid || m.p2 === pid);
+                if (m) {
+                    const isP1 = m.p1 === pid;
+                    const oppId = isP1 ? m.p2 : m.p1;
+                    const opp = data.players.find(p => p.id === oppId);
+                    const myScore = isP1 ? m.s1 : m.s2;
+                    const oppScore = isP1 ? m.s2 : m.s1;
+
+                    let oppWins = 0;
+                    (data.rounds || []).forEach(subR => {
+                        if (subR.bye === oppId) oppWins++;
+                        const subM = subR.matches.find(mm => mm.p1 === oppId || mm.p2 === oppId);
+                        if(subM && subM.s1 && subM.s2) {
+                            const subMyS = subM.p1 === oppId ? parseInt(subM.s1) : parseInt(subM.s2);
+                            const subOpS = subM.p1 === oppId ? parseInt(subM.s2) : parseInt(subM.s1);
+                            if(subMyS > subOpS) oppWins++;
+                        }
+                    });
+                    totalBuchholz += oppWins;
+
+                    let resultClass = "bg-slate-50 border-slate-100";
+                    let resultText = "En cours";
+                    if(myScore !== '' && oppScore !== '') {
+                        if(parseInt(myScore) > parseInt(oppScore)) { resultClass = "bg-green-50 border-green-100"; resultText = "Victoire"; }
+                        else if(parseInt(myScore) < parseInt(oppScore)) { resultClass = "bg-red-50 border-red-100"; resultText = "Défaite"; }
+                        else { resultClass = "bg-blue-50 border-blue-100"; resultText = "Égalité"; }
+                    }
+
+                    list.innerHTML += `<div class="flex flex-col ${resultClass} p-3 rounded-lg border mb-2"><div class="flex justify-between items-center mb-1"><span class="text-xs font-bold text-slate-400">Ronde ${roundNum}</span><span class="text-xs font-bold text-slate-500 uppercase">${resultText}</span></div><div class="flex justify-between items-center"><span class="font-bold text-slate-700">vs ${opp ? opp.name : '???'}</span><span class="font-mono text-lg font-black">${myScore || '-'} - ${oppScore || '-'}</span></div><div class="mt-1 pt-1 border-t border-slate-200/50 flex justify-end"><span class="text-[10px] text-slate-400">Buchholz: <b>${oppWins}</b></span></div></div>`;
+                }
+            });
+            document.getElementById('hist-buchholz').innerText = totalBuchholz;
+            document.getElementById('modal-history').classList.remove('hidden');
+        };
+
+        window.openPlayerStandingsModal = () => {
+            const data = window.tournamentData;
+            if (!data || !data.players) return;
+
+            // Calculate stats
+            const stats = data.players.map(p => {
+                let wins = 0, points = 0, diff = 0;
+                (data.rounds || []).forEach(r => {
+                    if (r.bye === p.id) { wins++; points+=3; return; }
+                    const match = r.matches.find(m => m.p1 === p.id || m.p2 === p.id);
+                    if (match && match.s1 !== '' && match.s2 !== '') {
+                        const myS = match.p1 === p.id ? parseInt(match.s1) : parseInt(match.s2);
+                        const opS = match.p1 === p.id ? parseInt(match.s2) : parseInt(match.s1);
+                        diff += myS - opS;
+                        if (myS > opS) { wins++; points += 3; }
+                        else if (myS === opS) { points += 1; }
+                    }
+                });
+                return { ...p, wins, points, diff };
+            });
+            stats.sort((a, b) => b.points - a.points || b.diff - a.diff);
+
+            // Render table
+            const standingsBody = document.getElementById('player-standings-body');
+            standingsBody.innerHTML = stats.map((p, i) => `
+                <tr class="${p.id === window.playerId ? 'bg-indigo-50' : ''}">
+                    <td class="p-4 w-12 text-center font-bold text-slate-400">${i+1}</td>
+                    <td class="p-4 font-bold">${p.name}</td>
+                    <td class="p-4 text-center font-mono font-bold">${p.wins}</td>
+                    <td class="p-4 text-center font-mono font-bold text-blue-600">${p.points}</td>
+                    <td class="p-4 text-center font-mono font-bold ${p.diff > 0 ? 'text-green-600' : 'text-red-600'}">${p.diff > 0 ? '+' : ''}${p.diff}</td>
+                </tr>
+            `).join('');
+
+            // Show modal
+            document.getElementById('modal-player-standings').classList.remove('hidden');
+            lucide.createIcons();
+        };
+
+        window.openTutorialModal = () => {
+            document.getElementById('modal-tutorial').classList.remove('hidden');
+        };
+
+        
+        window.openPlayerListModal = () => {
+            const link = `${window.location.origin}${window.location.pathname}?t=${window.tournamentId}`;
+            document.getElementById('share-link').innerText = link;
+            const qrCodeElement = document.getElementById('qrcode');
+            qrCodeElement.innerHTML = '';
+            new QRCode(qrCodeElement, { text: link, width: 200, height: 200 });
+            document.getElementById('modal-qr').classList.remove('hidden');
+        };
+
+        window.openAdminLinkModal = () => {
+            const data = window.tournamentData;
+            if (!data || !data.id) return alert("Tournoi non chargé.");
+            if (!data.adminKey) return alert("Clé admin en cours de création, réessayez dans quelques secondes.");
+
+            const url = new URL(window.location.href);
+            url.searchParams.set('t', data.id);
+            url.searchParams.set('a', data.adminKey);
+            url.searchParams.delete('p');
+            const link = url.toString();
+
+            document.getElementById('admin-share-link').innerText = link;
+            const qrCodeElement = document.getElementById('admin-qrcode');
+            qrCodeElement.innerHTML = '';
+            new QRCode(qrCodeElement, { text: link, width: 200, height: 200 });
+            document.getElementById('modal-admin-qr').classList.remove('hidden');
+        };
+
+        window.switchTab = (tab) => {
+            ['setup', 'matches', 'standings'].forEach(t => {
+                document.getElementById(`view-${t}`).classList.add('hidden');
+                document.getElementById(`tab-${t}`).classList.remove('bg-white', 'text-slate-900', 'shadow-md');
+                document.getElementById(`tab-${t}`).classList.add('text-slate-500');
+            });
+            document.getElementById(`view-${tab}`).classList.remove('hidden');
+            document.getElementById(`tab-${tab}`).classList.add('bg-white', 'text-slate-900', 'shadow-md');
+            document.getElementById(`tab-${tab}`).classList.remove('text-slate-500');
+        };
+
+        function getPlayerNameStyle(name) {
+            if (name && name.length > 8) {
+                return 'style="font-size: 0.75rem; line-height: 1rem;"';
+            }
+            return '';
+        }
+
+        function renderAdminView() {
+            const data = window.tournamentData;
+            
+            // Counts
+            document.getElementById('count-players').innerText = (data.players || []).length;
+            document.getElementById('court-count').innerText = data.nbCourts || 4;
+
+            // Player list in setup
+            const playerList = document.getElementById('setup-player-list');
+            playerList.innerHTML = (data.players || []).map(p => `
+                <li class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm">
+                    <span class="font-bold">${p.name}</span>
+                    <div class="flex items-center gap-2">
+                        <button onclick="togglePlayerStatus('${p.id}')" class="p-2 rounded-full ${p.active ? 'bg-green-100 text-green-600' : 'bg-slate-100 text-slate-400'}"><i data-lucide="power" class="w-4 h-4"></i></button>
+                        <button onclick="removePlayer('${p.id}')" class="p-2 rounded-full hover:bg-red-50 text-red-500"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
+                    </div>
+                </li>
+            `).join('');
+
+            // Start button
+            document.getElementById('btn-start').disabled = (data.players || []).length < 2;
+
+            if (data.status === 'setup') {
+                switchTab('setup');
+            } else {
+                // Matches view
+                document.getElementById('round-num').innerText = data.currentRound;
+                const currentRoundObj = data.rounds[data.currentRound - 1];
+                
+                const layout = calculateRotationLayout(currentRoundObj.matches.length, data.nbCourts);
+                const totalRotations = layout.rotations;
+                const matchesPerSlice = layout.matchesPerSlice;
+
+                document.getElementById('rot-current').innerText = data.currentRotation;
+                document.getElementById('rot-total').innerText = totalRotations;
+
+                const rotationMatches = currentRoundObj.matches.slice((data.currentRotation - 1) * matchesPerSlice, data.currentRotation * matchesPerSlice);
+                const matchesGrid = document.getElementById('matches-grid');
+                matchesGrid.innerHTML = rotationMatches.map((m, i) => {
+                    const p1 = data.players.find(p => p.id === m.p1);
+                    const p2 = data.players.find(p => p.id === m.p2);
+                    const courtNum = i + 1;
+                    const matchIdx = currentRoundObj.matches.indexOf(m);
+                    return `
+                        <div class="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
+                            <div class="bg-slate-800 text-white p-3 font-bold flex justify-between items-center">
+                                <span>Terrain ${courtNum}</span>
+                            </div>
+                            <div class="p-4">
+                                <div class="badminton-court rounded-lg mb-4">
+                                    <div class="court-line net"></div>
+                                    <div class="court-line service-line-v-left"></div>
+                                    <div class="court-line service-line-v-right"></div>
+                                    <div class="court-line center-line-h-left"></div>
+                                    <div class="court-line center-line-h-right"></div>
+                                    
+                                    <div class="absolute top-2 left-2 text-white text-center">
+                                        <div class="font-bold text-base" ${getPlayerNameStyle(p1 ? p1.name : '')}>${p1 ? p1.name : 'N/A'}</div>
+                                        <button onclick="openNumpad(${matchIdx}, 1, '${m.s1}')" class="w-16 text-center font-bold text-base bg-slate-900/50 border border-slate-200/50 rounded-lg p-1 mt-1">${m.s1 || 'Score'}</button>
+                                    </div>
+                                    <div class="absolute bottom-2 right-2 text-white text-center">
+                                        <div class="font-bold text-base" ${getPlayerNameStyle(p2 ? p2.name : '')}>${p2 ? p2.name : 'N/A'}</div>
+                                        <button onclick="openNumpad(${matchIdx}, 2, '${m.s2}')" class="w-16 text-center font-bold text-base bg-slate-900/50 border border-slate-200/50 rounded-lg p-1 mt-1">${m.s2 || 'Score'}</button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    `;
+                }).join('');
+
+                const allScoresEntered = rotationMatches.every(m => m.s1 !== '' && m.s2 !== '');
+                const validateBtn = document.getElementById('btn-validate-rotation');
+                if(validateBtn) {
+                    validateBtn.disabled = !allScoresEntered;
+                }
+
+                if (currentRoundObj.bye) {
+                    const byePlayer = data.players.find(p => p.id === currentRoundObj.bye);
+                    document.getElementById('bye-banner').classList.remove('hidden');
+                    document.getElementById('bye-name').innerText = byePlayer ? byePlayer.name : 'N/A';
+                } else {
+                    document.getElementById('bye-banner').classList.add('hidden');
+                }
+
+                // Standings view
+                const stats = data.players.map(p => {
+                    let wins = 0, points = 0, diff = 0;
+                    (data.rounds || []).forEach(r => {
+                        if (r.bye === p.id) { wins++; points+=3; return; }
+                        const match = r.matches.find(m => m.p1 === p.id || m.p2 === p.id);
+                        if (match && match.s1 !== '' && match.s2 !== '') {
+                            const myS = match.p1 === p.id ? parseInt(match.s1) : parseInt(match.s2);
+                            const opS = match.p1 === p.id ? parseInt(match.s2) : parseInt(match.s1);
+                            diff += myS - opS;
+                            if (myS > opS) { wins++; points += 3; }
+                            else if (myS === opS) { points += 1; }
+                        }
+                    });
+                    return { ...p, wins, points, diff };
+                });
+                stats.sort((a, b) => b.points - a.points || b.diff - a.diff);
+                const standingsBody = document.getElementById('standings-body');
+                standingsBody.innerHTML = stats.map((p, i) => `
+                    <tr class="hover:bg-slate-50 cursor-pointer" onclick="openPlayerHistory('${p.id}')">
+                        <td class="p-4 w-12 text-center font-bold text-slate-400">${i+1}</td>
+                        <td class="p-4 font-bold">${p.name}</td>
+                        <td class="p-4 text-center font-mono font-bold">${p.wins}</td>
+                        <td class="p-4 text-center font-mono font-bold text-blue-600">${p.points}</td>
+                        <td class="p-4 text-center font-mono font-bold ${p.diff > 0 ? 'text-green-600' : 'text-red-600'}">${p.diff > 0 ? '+' : ''}${p.diff}</td>
+                    </tr>
+                `).join('');
+
+                // Round recommendation
+                const playerCount = data.players.length;
+                const recDiv = document.getElementById('round-recommendation');
+                if (playerCount > 0) {
+                    let recommendedRounds;
+                    if (playerCount <= 8) recommendedRounds = 3;
+                    else if (playerCount <= 16) recommendedRounds = 4;
+                    else if (playerCount <= 32) recommendedRounds = 5;
+                    else if (playerCount <= 64) recommendedRounds = 6;
+                    else if (playerCount <= 128) recommendedRounds = 7;
+                    else recommendedRounds = Math.ceil(Math.log2(playerCount));
+                    
+                    document.getElementById('rec-player-count').innerText = playerCount;
+                    document.getElementById('rec-round-count').innerText = recommendedRounds;
+                    recDiv.style.display = 'block';
+                } else {
+                    recDiv.style.display = 'none';
+                }
+                
+                switchTab('matches');
+            }
+        }
+
+        function renderPlayerView() {
+            const data = window.tournamentData;
+            const player = data.players.find(p => p.id === window.playerId);
+            if (!player) {
+                alert("Joueur non trouvé !");
+                const url = new URL(window.location);
+                url.searchParams.delete('p');
+                window.location.href = url.toString();
+                return;
+            }
+
+            document.getElementById('player-name-header').innerText = player.name;
+            document.getElementById('player-avatar').innerText = player.name.charAt(0).toUpperCase();
+            setPlayerScoreLock(false);
+
+            const currentRoundObj = data.rounds[data.currentRound - 1];
+            let myMatch = null;
+            if (currentRoundObj) {
+                myMatch = currentRoundObj.matches.find(m => m.p1 === player.id || m.p2 === player.id);
+            }
+
+            if (myMatch) {
+                const layout = calculateRotationLayout(currentRoundObj.matches.length, data.nbCourts);
+                const matchesPerSlice = layout.matchesPerSlice;
+
+                const matchIdx = currentRoundObj.matches.indexOf(myMatch);
+                const rotationNum = Math.floor(matchIdx / matchesPerSlice) + 1;
+                const courtNum = (matchIdx % matchesPerSlice) + 1;
+
+                if (rotationNum === data.currentRotation) {
+                    // Show match card
+                    document.getElementById('player-match-card').classList.remove('hidden');
+                    document.getElementById('player-wait-screen').classList.add('hidden');
+                    
+                    const isP1 = myMatch.p1 === player.id;
+                    window.isP1 = isP1;
+                    window.currentMatchIdx = matchIdx;
+                    const opponentId = isP1 ? myMatch.p2 : myMatch.p1;
+                    const opponent = data.players.find(p => p.id === opponentId);
+
+                    document.getElementById('p-court').innerText = courtNum;
+                    document.getElementById('p-p1-name').innerText = isP1 ? player.name : (opponent ? opponent.name : '???');
+                    document.getElementById('p-p2-name').innerText = isP1 ? (opponent ? opponent.name : '???') : player.name;
+                    // Keep inputs aligned with match data: left = p1, right = p2
+                    document.getElementById('p-score-1').value = myMatch.s1 ?? '';
+                    document.getElementById('p-score-2').value = myMatch.s2 ?? '';
+                    const scoreLocked = myMatch.s1 !== '' && myMatch.s2 !== '';
+                    setPlayerScoreLock(scoreLocked);
+                    
+                    if(!isP1) {
+                        document.getElementById('p-p1-name').parentNode.querySelector('div:last-child').innerText = 'ADV.';
+                        document.getElementById('p-p2-name').parentNode.querySelector('div:last-child').innerText = 'VOUS';
+                    }
+
+                } else {
+                    // Show wait screen with match info
+                    document.getElementById('player-wait-screen').classList.remove('hidden');
+                    document.getElementById('player-match-card').classList.add('hidden');
+                    
+                    document.getElementById('wait-info-bye').classList.add('hidden');
+                    document.getElementById('wait-info-match').classList.remove('hidden');
+
+                    const isP1 = myMatch.p1 === player.id;
+                    const opponentId = isP1 ? myMatch.p2 : myMatch.p1;
+                    const opponent = data.players.find(p => p.id === opponentId);
+
+                    document.getElementById('wait-rotation-num').innerText = rotationNum;
+                    document.getElementById('wait-court-num').innerText = courtNum;
+                    document.getElementById('wait-opponent-name').innerText = opponent ? opponent.name : '???';
+                    const scoreLocked = myMatch.s1 !== '' && myMatch.s2 !== '';
+                    setPlayerScoreLock(scoreLocked);
+                }
+            } else {
+                // Show wait screen for bye
+                document.getElementById('player-wait-screen').classList.remove('hidden');
+                document.getElementById('player-match-card').classList.add('hidden');
+                
+                document.getElementById('wait-info-bye').classList.remove('hidden');
+                document.getElementById('wait-info-match').classList.add('hidden');
+                setPlayerScoreLock(false);
+            }
+        }
+
+        function renderSelectPlayerView() {
+            const data = window.tournamentData;
+            const list = document.getElementById('select-list');
+            list.innerHTML = (data.players || []).map(p => `
+                <button onclick="selectSelf('${p.id}')" class="w-full text-left p-4 bg-white hover:bg-slate-50 rounded-xl font-bold text-lg transition-colors flex items-center gap-4">
+                    <div class="w-10 h-10 bg-slate-100 rounded-full flex items-center justify-center font-black">${p.name.charAt(0)}</div>
+                    <span>${p.name}</span>
+                </button>
+            `).join('');
+        }
+
+        function renderApp() {
+            const data = window.tournamentData;
+            if (!data) return;
+            const storedKey = getStoredAdminKey(data.id);
+            const isAdmin = (window.currentUser && data.adminId === window.currentUser.uid) || (data.adminKey && storedKey === data.adminKey);
+            const isPlayer = !!window.playerId;
+
+            document.getElementById('app-container').classList.remove('hidden');
+            document.getElementById('home-screen').classList.add('hidden');
+            
+            if (isAdmin) {
+                document.getElementById('admin-header').classList.remove('hidden');
+                document.getElementById('admin-view').classList.remove('hidden');
+                document.getElementById('player-header').classList.add('hidden');
+                document.getElementById('player-view').classList.add('hidden');
+                document.getElementById('select-player-view').classList.add('hidden');
+                renderAdminView();
+            } else if (isPlayer) {
+                document.getElementById('player-header').classList.remove('hidden');
+                document.getElementById('player-view').classList.remove('hidden');
+                document.getElementById('admin-header').classList.add('hidden');
+                document.getElementById('admin-view').classList.add('hidden');
+                document.getElementById('select-player-view').classList.add('hidden');
+                renderPlayerView();
+            } else {
+                document.getElementById('select-player-view').classList.remove('hidden');
+                document.getElementById('admin-header').classList.add('hidden');
+                document.getElementById('admin-view').classList.add('hidden');
+                document.getElementById('player-header').classList.add('hidden');
+                document.getElementById('player-view').classList.add('hidden');
+                renderSelectPlayerView();
+            }
+            lucide.createIcons();
+            handleTimerSync(window.tournamentData.timer);
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            setupInteractionGuards();
+            setupWakeLock();
+            setupFullscreenControls();
+        });
+
+        init();
+    </script>
+
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap');
+        body { font-family: 'Inter', sans-serif; }
+        html, body { touch-action: manipulation; }
+        .fade-in { animation: fadeIn 0.4s ease-out; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        /* TERRAIN CSS */
+        .badminton-court { background-color: #059669; position: relative; width: 100%; height: 100px; border: 3px solid white; overflow: hidden; box-shadow: inset 0 0 30px rgba(0,0,0,0.2); }
+        .court-line { position: absolute; background-color: rgba(255,255,255,0.8); }
+        .net { left: 50%; top: -10px; bottom: -10px; width: 4px; border-left: 2px dashed #e2e8f0; transform: translateX(-50%); z-index: 10; }
+        .service-line-v-left { left: 35%; top: 0; bottom: 0; width: 2px; }
+        .service-line-v-right { right: 35%; top: 0; bottom: 0; width: 2px; }
+        .center-line-h-left { top: 50%; left: 0; width: 35%; height: 2px; transform: translateY(-50%); }
+        .center-line-h-right { top: 50%; right: 0; width: 35%; height: 2px; transform: translateY(-50%); }
+    </style>
+</head>
+<body class="bg-slate-100 text-slate-800 min-h-screen">
+
+    <!-- TIMER OVERLAY -->
+    <div id="timer-overlay" onclick="dismissTimerOverlay()" class="hidden fixed inset-0 z-[100] bg-red-600/90 backdrop-blur-sm flex flex-col items-center justify-center text-white animate-pulse cursor-pointer">
+        <i data-lucide="bell-ring" class="w-32 h-32 mb-8 animate-bounce"></i>
+        <h1 class="text-6xl font-black uppercase tracking-tighter">Fin du temps !</h1>
+        <p class="text-2xl mt-4 font-bold">Terminez le point en cours</p>
+        <button onclick="event.stopPropagation(); dismissTimerOverlay();" class="mt-8 bg-white/20 hover:bg-white/30 text-white font-bold py-3 px-8 rounded-full transition-colors">
+            OK
+        </button>
+    </div>
+
+    <!-- LOADING -->
+    <div id="loading-screen" class="fixed inset-0 bg-slate-900 flex items-center justify-center z-[50] text-white flex-col gap-4">
+        <div class="w-10 h-10 border-4 border-green-500 border-t-transparent rounded-full animate-spin"></div>
+        <p class="font-mono text-sm animate-pulse">Chargement...</p>
+    </div>
+
+    <!-- HOME -->
+    <div id="home-screen" class="hidden min-h-screen flex flex-col items-center justify-start pt-12 pb-12 px-4 bg-slate-900 text-white text-center overflow-y-auto">
+        <div class="w-24 h-24 bg-gradient-to-br from-green-500 to-green-700 rounded-3xl flex items-center justify-center mb-6 shadow-2xl rotate-3 hover:scale-105 transition-transform border border-white/10 overflow-hidden">
+            <img src="logo.png" alt="BadSwiss logo" class="w-full h-full object-contain">
+        </div>
+        <h1 class="text-5xl font-black mb-4 tracking-tight">BadSwiss <span class="text-green-500">Live</span></h1>
+        <p class="text-slate-400 mb-8 max-w-sm mx-auto leading-relaxed">Gestion de tournois Pro.<br>Rondes Suisses & Timer Synchro.</p>
+        
+        <div class="flex flex-col gap-4 w-full max-w-xs mb-16">
+            <button id="btn-create" onclick="window.createTournament()" class="bg-white text-slate-900 px-8 py-4 rounded-xl font-bold shadow-xl hover:bg-green-50 transition-all flex items-center justify-center gap-2 transform active:scale-95">
+                <i data-lucide="plus-circle" class="w-5 h-5 text-green-600"></i> Créer un Tournoi
+            </button>
+            <button onclick="openTutorialModal()" class="text-slate-400 hover:text-white font-semibold text-sm flex items-center justify-center gap-2 py-3 transition-colors border border-transparent hover:border-slate-700 rounded-xl">
+                <i data-lucide="book-open" class="w-4 h-4"></i> Comment ça marche ?
+            </button>
+        </div>
+    </div>
+
+    <!-- TUTORIAL MODAL -->
+    <div id="modal-tutorial" class="hidden fixed inset-0 bg-slate-900/90 z-[60] flex items-center justify-center p-4 fade-in backdrop-blur-sm">
+        <div class="bg-white p-8 rounded-3xl max-w-[90rem] w-full text-left relative shadow-2xl overflow-y-auto max-h-[90vh]">
+            <button onclick="document.getElementById('modal-tutorial').classList.add('hidden')" class="absolute top-4 right-4 text-slate-400 hover:text-black p-2 bg-slate-100 rounded-full transition-colors"><i data-lucide="x" class="w-5 h-5"></i></button>
+            <h2 class="text-2xl font-bold mb-10 text-slate-800 flex items-center justify-center gap-2">
+                <i data-lucide="book-open" class="w-6 h-6 text-green-600"></i> Guide d'utilisation
+            </h2>
+            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+                
+                <!-- Step 1: Création -->
+                <div class="bg-slate-50 p-5 rounded-2xl border border-slate-200 group flex flex-col">
+                    <div class="bg-white w-10 h-10 rounded-xl flex items-center justify-center mb-4 border border-slate-200 text-green-600 font-black text-lg">1</div>
+                    <h3 class="font-bold text-lg mb-2 text-slate-800">Créer un Tournoi</h3>
+                    <p class="text-slate-500 text-sm mb-4 leading-relaxed flex-grow">
+                        Commencez par cliquer sur "Créer un tournoi". Vous deviendrez l'administrateur et accéderez au panneau de configuration.
+                    </p>
+                    <div class="bg-white rounded-xl p-3 border border-slate-200 opacity-90 mt-auto flex flex-col items-center gap-2">
+                        <button class="bg-green-500 text-white px-4 py-2 rounded-lg font-bold text-xs w-full flex items-center justify-center gap-1">
+                            <i data-lucide="plus-circle" class="w-4 h-4"></i> Créer un Tournoi
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Step 2: Configuration -->
+                <div class="bg-slate-50 p-5 rounded-2xl border border-slate-200 group flex flex-col">
+                    <div class="bg-white w-10 h-10 rounded-xl flex items-center justify-center mb-4 border border-slate-200 text-green-600 font-black text-lg">2</div>
+                    <h3 class="font-bold text-lg mb-2 text-slate-800">Configuration</h3>
+                    <p class="text-slate-500 text-sm mb-4 leading-relaxed flex-grow">
+                        Ajoutez les joueurs, ajustez le nombre de terrains. Le bouton "Auto" remplit avec des joueurs de démo. Le bouton <i data-lucide="power" class="w-3 h-3 inline-block text-red-500"></i> déclare un joueur forfait (abandon).
+                    </p>
+                    <div class="bg-white rounded-xl p-3 border border-slate-200 opacity-90 mt-auto flex flex-col gap-2">
+                        <div class="flex gap-1">
+                            <input type="text" placeholder="Nom..." class="flex-grow p-1 bg-slate-100 border border-slate-200 rounded-md text-[8px]">
+                            <button class="bg-slate-800 text-white px-2 rounded-md font-bold text-[8px]">+</button>
+                        </div>
+                        <div class="flex justify-between items-center bg-slate-100 p-1 rounded-md">
+                            <span class="text-[8px] font-bold">Joueur A</span>
+                            <i data-lucide="power" class="w-3 h-3 text-green-500"></i>
+                        </div>
+                        <div class="flex justify-between items-center bg-slate-100 p-1 rounded-md opacity-50">
+                            <span class="text-[8px] font-bold line-through">Joueur B</span>
+                            <i data-lucide="power" class="w-3 h-3 text-red-500"></i>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Step 3: Lancement -->
+                <div class="bg-slate-50 p-5 rounded-2xl border border-slate-200 group flex flex-col">
+                    <div class="bg-white w-10 h-10 rounded-xl flex items-center justify-center mb-4 border border-slate-200 text-green-600 font-black text-lg">3</div>
+                    <h3 class="font-bold text-lg mb-2 text-slate-800">Lancer le Tournoi</h3>
+                    <p class="text-slate-500 text-sm mb-4 leading-relaxed flex-grow">
+                        Une fois les joueurs inscrits, lancez la première ronde. Le système génère les matchs selon le principe de la ronde suisse.
+                    </p>
+                    <div class="bg-white rounded-xl p-3 border border-slate-200 opacity-90 mt-auto flex flex-col items-center gap-2">
+                        <button class="w-full bg-green-600 text-white py-2 rounded-lg font-bold text-xs">Lancer le Tournoi</button>
+                    </div>
+                </div>
+
+                <!-- Step 4: Partage -->
+                <div class="bg-slate-50 p-5 rounded-2xl border border-slate-200 group flex flex-col">
+                    <div class="bg-white w-10 h-10 rounded-xl flex items-center justify-center mb-4 border border-slate-200 text-green-600 font-black text-lg">4</div>
+                    <h3 class="font-bold text-lg mb-2 text-slate-800">Accès Joueur</h3>
+                    <p class="text-slate-500 text-sm mb-4 leading-relaxed flex-grow">
+                        Cliquez sur l'icône QR Code pour afficher le lien et le code que les joueurs scanneront pour accéder à leur interface personnelle.
+                    </p>
+                    <div class="bg-white rounded-xl p-3 border border-slate-200 opacity-90 mt-auto flex items-center justify-center h-24 relative overflow-hidden">
+                        <i data-lucide="qr-code" class="w-16 h-16 text-slate-100 absolute"></i>
+                        <i data-lucide="smartphone" class="w-10 h-10 text-slate-800 relative z-10"></i>
+                    </div>
+                </div>
+
+                <!-- Step 5: Gestion des Matchs -->
+                <div class="bg-slate-50 p-5 rounded-2xl border border-slate-200 group flex flex-col">
+                    <div class="bg-white w-10 h-10 rounded-xl flex items-center justify-center mb-4 border border-slate-200 text-green-600 font-black text-lg">5</div>
+                    <h3 class="font-bold text-lg mb-2 text-slate-800">Gestion des Matchs</h3>
+                    <p class="text-slate-500 text-sm mb-4 leading-relaxed flex-grow">
+                        L'admin saisit les scores. Le bouton "Suivant" n'est actif que si tous les scores de la rotation sont entrés. Le chrono est synchronisé sur tous les appareils.
+                    </p>
+                    <div class="bg-white rounded-xl p-3 border border-slate-200 opacity-90 mt-auto flex flex-col gap-2">
+                        <div class="badminton-court rounded-md" style="height: 60px; background-color: #059669; border: 1px solid white; position: relative;">
+                             <div class="absolute top-1 left-1 text-white text-[6px] text-center"><div class="font-bold">Joueur C</div><input type="number" value="21" class="w-6 text-center text-[6px] bg-slate-900/50 rounded-sm p-0.5 mt-0.5"></div>
+                             <div class="absolute bottom-1 right-1 text-white text-[6px] text-center"><div class="font-bold">Joueur D</div><input type="number" value="19" class="w-6 text-center text-[6px] bg-slate-900/50 rounded-sm p-0.5 mt-0.5"></div>
+                        </div>
+                        <button class="w-full bg-slate-800 text-white py-1 rounded-md font-bold text-[8px] disabled:opacity-50" disabled>Suivant</button>
+                    </div>
+                </div>
+
+                <!-- Step 6: Interface Joueur -->
+                <div class="bg-slate-50 p-5 rounded-2xl border border-slate-200 group flex flex-col">
+                    <div class="bg-white w-10 h-10 rounded-xl flex items-center justify-center mb-4 border border-slate-200 text-green-600 font-black text-lg">6</div>
+                    <h3 class="font-bold text-lg mb-2 text-slate-800">Interface Joueur</h3>
+                    <p class="text-slate-500 text-sm mb-4 leading-relaxed flex-grow">
+                        Chaque joueur voit son match en cours, son terrain, et peut saisir son score. L'écran d'attente s'affiche si aucun match n'est assigné.
+                    </p>
+                     <div class="bg-white rounded-xl p-3 border border-slate-200 opacity-90 mt-auto flex flex-col gap-2">
+                        <div class="bg-green-600 text-white p-1 text-center font-bold text-[8px] rounded-t-lg">Match en cours</div>
+                        <div class="text-center font-bold text-xs">Terrain 3</div>
+                        <div class="flex justify-around items-center text-xs">
+                            <span>Vous</span> <span>vs</span> <span>Adv.</span>
+                        </div>
+                        <div class="flex gap-2 px-2">
+                            <input type="number" class="w-full text-center font-bold text-lg bg-slate-100 rounded-md p-1">
+                            <input type="number" class="w-full text-center font-bold text-lg bg-slate-100 rounded-md p-1">
+                        </div>
+                        <button class="w-full bg-slate-800 text-white py-1 rounded-md font-bold text-[8px]">Valider</button>
+                    </div>
+                </div>
+
+                <!-- Step 7: Classement -->
+                <div class="bg-slate-50 p-5 rounded-2xl border border-slate-200 group flex flex-col">
+                    <div class="bg-white w-10 h-10 rounded-xl flex items-center justify-center mb-4 border border-slate-200 text-green-600 font-black text-lg">7</div>
+                    <h3 class="font-bold text-lg mb-2 text-slate-800">Classement & Stats</h3>
+                    <p class="text-slate-500 text-sm mb-4 leading-relaxed flex-grow">
+                        Le classement est mis à jour en temps réel. Cliquez sur un joueur pour voir son historique de matchs et son score Buchholz (somme des victoires de ses adversaires).
+                    </p>
+                    <div class="bg-white rounded-xl p-3 border border-slate-200 opacity-90 mt-auto flex flex-col gap-1 text-[8px]">
+                        <div class="flex justify-between font-bold bg-slate-100 p-1 rounded-t-md"><span>#</span><span>Joueur</span><span>Pts</span><span>Diff</span></div>
+                        <div class="flex justify-between p-1"><span>1</span><span>Joueur A</span><span>6</span><span class="text-green-600">+15</span></div>
+                        <div class="flex justify-between p-1"><span>2</span><span>Joueur D</span><span>3</span><span class="text-red-600">-2</span></div>
+                    </div>
+                </div>
+
+                <!-- Step 8: Fin -->
+                <div class="bg-slate-50 p-5 rounded-2xl border border-slate-200 group flex flex-col">
+                    <div class="bg-white w-10 h-10 rounded-xl flex items-center justify-center mb-4 border border-slate-200 text-green-600 font-black text-lg">8</div>
+                    <h3 class="font-bold text-lg mb-2 text-slate-800">Fin du Tournoi</h3>
+                    <p class="text-slate-500 text-sm mb-4 leading-relaxed flex-grow">
+                        Après la dernière ronde, le classement final est disponible. Le joueur avec le plus de points et le meilleur différentiel gagne.
+                    </p>
+                    <div class="bg-white rounded-xl p-3 border border-slate-200 opacity-90 mt-auto flex flex-col items-center gap-2">
+                        <i data-lucide="trophy" class="w-10 h-10 text-yellow-500"></i>
+                        <div class="font-bold text-center">
+                            <div class="text-xs">Vainqueur</div>
+                            <div class="text-lg">Joueur A</div>
+                        </div>
+                    </div>
+                </div>
+
+            </div>
+        </div>
+    </div>
+
+    <!-- APP CONTAINER -->
+    <div id="app-container" class="hidden max-w-5xl mx-auto px-4 py-4 pb-24">
+        
+        <!-- HEADER ADMIN -->
+        <header id="admin-header" class="hidden flex flex-col md:flex-row justify-between items-center mb-6 bg-white p-4 rounded-2xl shadow-sm border border-slate-200 sticky top-2 z-40 gap-4">
+            <div class="flex items-center gap-3">
+                <div class="bg-slate-900 p-2.5 rounded-xl text-white"><i data-lucide="crown" class="w-5 h-5"></i></div>
+                <div><h1 class="font-bold text-lg leading-none">Admin</h1><span class="text-[10px] text-green-600 font-bold uppercase">En ligne</span></div>
+            </div>
+            <!-- TIMER -->
+            <div class="flex items-center bg-slate-100 rounded-xl border border-slate-200 p-1 shadow-inner w-full md:w-auto justify-between">
+                <div class="flex">
+                    <button onclick="resetTimer(3)" class="p-2 hover:bg-white rounded-lg text-xs font-bold text-slate-500" title="3 min">3m</button>
+                    <button onclick="resetTimer(12)" class="p-2 hover:bg-white rounded-lg text-xs font-bold text-slate-500" title="12 min">12m</button>
+                    <button onclick="setCustomTimer()" class="p-2 hover:bg-white rounded-lg text-slate-500" title="Temps personnalisé"><i data-lucide="clock" class="w-4 h-4"></i></button>
+                </div>
+                <div class="timer-display font-mono text-3xl font-black px-4 w-32 text-center text-slate-800 tracking-tighter">--:--</div>
+                <button onclick="toggleTimer()" class="p-2 bg-slate-800 text-white rounded-lg hover:bg-slate-700 transition-colors shadow-md"><i data-lucide="play" class="w-4 h-4 fill-current"></i></button>
+            </div>
+            <div class="flex items-center gap-2">
+                <button onclick="openPlayerListModal()" class="bg-indigo-50 text-indigo-700 px-4 py-2 rounded-xl font-bold text-sm"><i data-lucide="qr-code" class="w-4 h-4"></i></button>
+                <button onclick="copyAdminLink()" class="bg-green-50 text-green-700 px-4 py-2 rounded-xl font-bold text-sm flex items-center gap-2"><i data-lucide="share-2" class="w-4 h-4"></i> Lien admin</button>
+                <button onclick="openAdminLinkModal()" class="bg-emerald-50 text-emerald-700 px-4 py-2 rounded-xl font-bold text-sm flex items-center gap-2"><i data-lucide="qr-code" class="w-4 h-4"></i> QR admin</button>
+                <div class="flex items-center bg-slate-100 rounded-xl p-1 border border-slate-200">
+                    <button onclick="updateCourts(-1)" class="w-8 h-8 font-bold text-slate-500">-</button>
+                    <span id="court-count" class="w-8 text-center font-bold text-sm">4</span>
+                    <button onclick="updateCourts(1)" class="w-8 h-8 font-bold text-slate-500">+</button>
+                </div>
+                <button data-fullscreen-btn onclick="toggleFullscreen()" class="bg-slate-900 text-white px-4 py-2 rounded-xl font-bold text-sm flex items-center gap-2 shadow-sm hover:bg-slate-800">
+                    <i data-lucide="maximize-2" class="w-4 h-4"></i>
+                    <span data-fullscreen-label>Plein écran</span>
+                </button>
+            </div>
+        </header>
+
+        <!-- HEADER JOUEUR -->
+        <header id="player-header" class="hidden mb-6 bg-white p-4 rounded-2xl shadow-sm border border-slate-200 flex justify-between items-center gap-4 sticky top-2 z-40">
+            <div class="flex items-center gap-3">
+                <img src="AFM_TELETHON.png" alt="AFM Téléthon" class="h-12 w-auto drop-shadow-lg bg-white rounded-xl p-2 border border-yellow-200">
+                <img src="logo.png" alt="BadSwiss" class="w-10 h-10 rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
+                <div class="w-12 h-12 bg-gradient-to-br from-indigo-500 to-purple-600 rounded-full flex items-center justify-center text-white font-bold text-lg" id="player-avatar">?</div>
+                <div><div class="text-[10px] font-bold text-slate-400 uppercase">Joueur</div><div class="text-xl font-black text-slate-800 leading-none truncate max-w-[150px]" id="player-name-header">...</div></div>
+            </div>
+            <div class="flex items-center gap-2">
+                <button data-fullscreen-btn onclick="toggleFullscreen()" class="bg-slate-900 text-white px-4 py-2 rounded-xl font-bold text-sm flex items-center gap-2 shadow-sm hover:bg-slate-800">
+                    <i data-lucide="maximize-2" class="w-4 h-4"></i>
+                    <span data-fullscreen-label>Plein écran</span>
+                </button>
+                <button onclick="openPlayerStandingsModal()" class="bg-blue-50 text-blue-700 px-4 py-2 rounded-xl font-bold text-sm flex items-center gap-2"><i data-lucide="list-ordered" class="w-4 h-4"></i> Classement</button>
+                <div class="bg-slate-50 px-4 py-2 rounded-xl border border-slate-200 text-center min-w-[100px]"><div class="text-[10px] font-bold text-slate-400 uppercase mb-0.5">Chrono</div><div class="timer-display font-mono text-2xl font-black text-slate-800 leading-none">--:--</div></div>
+                <img src="AFM_TELETHON.png" alt="AFM Téléthon" class="h-12 w-auto drop-shadow-lg bg-white rounded-xl p-2 border border-yellow-200">
+            </div>
+        </header>
+
+        <!-- SELECTION JOUEUR -->
+        <div id="select-player-view" class="hidden max-w-md mx-auto fade-in">
+            <div class="text-center mb-6"><h2 class="text-2xl font-bold text-slate-800">Qui êtes-vous ?</h2></div>
+            <div id="select-list" class="space-y-2 bg-white p-2 rounded-2xl shadow-sm border border-slate-200"></div>
+            <div class="text-center mt-8"><button onclick="window.location.reload()" class="text-slate-400 text-sm"><i data-lucide="refresh-cw" class="w-3 h-3 inline"></i> Rafraîchir</button></div>
+        </div>
+
+        <!-- VUE ADMIN -->
+        <div id="admin-view" class="hidden space-y-6">
+            <div class="flex justify-center items-center gap-3">
+                <img src="AFM_TELETHON.png" alt="AFM Téléthon" class="h-12 w-auto drop-shadow-lg bg-white rounded-xl p-2 border border-yellow-200">
+                <div class="bg-white p-1.5 rounded-xl shadow-sm border border-slate-200 inline-flex gap-1">
+                    <button onclick="switchTab('setup')" id="tab-setup" class="px-5 py-2.5 rounded-lg text-sm font-bold flex gap-2 items-center"><i data-lucide="settings" class="w-4 h-4"></i> Config</button>
+                    <button onclick="switchTab('matches')" id="tab-matches" class="px-5 py-2.5 rounded-lg text-sm font-bold flex gap-2 items-center"><i data-lucide="swords" class="w-4 h-4"></i> Matchs</button>
+                    <button onclick="switchTab('standings')" id="tab-standings" class="px-5 py-2.5 rounded-lg text-sm font-bold flex gap-2 items-center"><i data-lucide="list-ordered" class="w-4 h-4"></i> Classement</button>
+                </div>
+                <img src="AFM_TELETHON.png" alt="AFM Téléthon" class="h-12 w-auto drop-shadow-lg bg-white rounded-xl p-2 border border-yellow-200">
+            </div>
+
+            <!-- TAB CONFIG -->
+            <div id="view-setup" class="hidden max-w-2xl mx-auto fade-in">
+                <div class="bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
+                    <div class="flex gap-2 mb-6">
+                        <input type="text" id="player-input" placeholder="Nom du joueur..." class="flex-grow p-3 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-green-500" onkeypress="if(event.key==='Enter') addPlayer()">
+                        <button onclick="addPlayer()" class="bg-slate-900 text-white px-6 rounded-xl font-bold"><i data-lucide="plus" class="w-5 h-5"></i></button>
+                    </div>
+                    <div class="bg-slate-50 rounded-xl border border-slate-200 overflow-hidden mb-6">
+                        <div class="flex justify-between items-center p-4 bg-slate-100 border-b border-slate-200">
+                            <span class="text-xs font-bold text-slate-500 uppercase flex items-center gap-2">Inscrits (<span id="count-players">0</span>)</span>
+                            <button onclick="fillRandom()" class="text-green-600 text-xs font-bold bg-green-100 px-2 py-1 rounded">Auto</button>
+                        </div>
+                        <ul id="setup-player-list" class="max-h-80 overflow-y-auto p-2 space-y-1"></ul>
+                    </div>
+                    <button onclick="generateRound()" id="btn-start" class="w-full bg-green-600 text-white py-4 rounded-xl font-bold text-lg shadow-xl hover:bg-green-500 transition-all disabled:opacity-50" disabled>Lancer le Tournoi</button>
+                </div>
+            </div>
+
+            <!-- TAB MATCHS -->
+            <div id="view-matches" class="hidden fade-in">
+                <div class="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 mb-6 flex justify-between items-center">
+                    <div><div class="text-xs font-bold text-slate-400 uppercase">Ronde</div><div class="text-3xl font-black text-slate-800">#<span id="round-num">1</span></div></div>
+                    <div class="text-right flex items-center gap-4">
+                        <div><div class="text-[10px] font-bold text-slate-400 uppercase">Rotation</div><div class="font-bold text-xl text-slate-700"><span id="rot-current">1</span>/<span id="rot-total">1</span></div></div>
+                        <button id="btn-validate-rotation" onclick="validateRotation()" class="bg-slate-900 text-white px-5 py-3 rounded-xl font-bold shadow-lg disabled:opacity-50 disabled:cursor-not-allowed">Suivant <i data-lucide="chevron-right" class="w-4 h-4 inline"></i></button>
+                    </div>
+                </div>
+                                <div id="bye-banner" class="hidden mb-6 bg-yellow-50 border border-yellow-200 p-4 rounded-xl text-yellow-800 text-sm font-bold flex items-center gap-3"><span class="bg-yellow-200 px-2 py-1 rounded text-[10px] font-black tracking-widest text-yellow-800">EXEMPT</span> <span id="bye-name" class="text-lg"></span></div>
+                                <div id="matches-grid" class="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-4"></div>
+                            </div>
+                
+                            <!-- TAB CLASSEMENT -->
+                            <div id="view-standings" class="hidden max-w-3xl mx-auto fade-in">
+                                <div class="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden mb-6">
+                                    <div class="p-4 bg-blue-50 text-blue-800 text-xs font-bold text-center border-b border-blue-100"><i data-lucide="info" class="w-3 h-3 inline"></i> Cliquez sur un joueur pour voir son historique</div>
+                                    <table class="w-full text-sm text-left"><thead class="bg-slate-50 text-slate-500 font-bold text-xs uppercase border-b border-slate-200"><tr><th class="p-4 w-12 text-center">#</th><th class="p-4">Joueur</th><th class="p-4 text-center">V</th><th class="p-4 text-center">Pts</th><th class="p-4 text-center">Diff</th></tr></thead><tbody id="standings-body" class="divide-y divide-slate-100"></tbody></table>
+                                </div>
+                                <div id="round-recommendation" class="text-center text-sm text-slate-500 mb-4" style="display: none;">
+                                    Pour <strong><span id="rec-player-count">0</span></strong> joueurs, il est recommandé de jouer <strong><span id="rec-round-count">0</span></strong> rondes.
+                                </div>
+                                <button onclick="generateRound()" class="w-full bg-blue-600 text-white py-4 rounded-xl font-bold text-lg shadow-xl hover:bg-blue-500">Générer la Ronde Suivante</button>
+                            </div>
+                        </div>
+                
+                        <!-- VUE JOUEUR -->
+                        <div id="player-view" class="hidden space-y-6 max-w-md mx-auto fade-in">
+                            <div id="player-match-card" class="hidden bg-white rounded-3xl shadow-xl shadow-slate-200/50 border border-slate-200 overflow-hidden relative">
+                                <div class="bg-green-600 text-white py-3 text-center font-bold text-sm uppercase"><span class="animate-pulse w-2 h-2 bg-green-300 rounded-full inline-block mr-2"></span> Match en cours</div>
+                                <div class="bg-green-600 pb-8 rounded-b-[50%] mb-[-40px] flex justify-center"><div class="bg-white text-green-700 px-6 py-2 rounded-2xl font-black text-4xl shadow-lg border-4 border-green-500/20">T<span id="p-court">1</span></div></div>
+                                <div class="px-6 pt-16 pb-8">
+                                    <div class="flex justify-between items-start mb-8 relative z-10">
+                                        <div class="text-center w-[40%]"><div class="font-black text-xl leading-tight mb-1 truncate" id="p-p1-name">Moi</div><div class="text-[10px] bg-indigo-100 text-indigo-700 font-bold px-2 py-0.5 rounded-full inline-block">VOUS</div></div>
+                                        <div class="font-black text-slate-200 text-3xl italic pt-2">VS</div>
+                                        <div class="text-center w-[40%]"><div class="font-black text-xl leading-tight mb-1 truncate text-slate-600" id="p-p2-name">Adv</div><div class="text-[10px] bg-slate-100 text-slate-500 font-bold px-2 py-0.5 rounded-full inline-block">ADV.</div></div>
+                                    </div>
+                                    <div class="bg-slate-50 p-6 rounded-2xl mb-6 border border-slate-100 shadow-inner">
+                                        <div class="flex items-center justify-between gap-4">
+                                            <input type="number" min="0" id="p-score-1" onclick="openPlayerNumpad(1)" onfocus="openPlayerNumpad(1)" readonly class="w-full h-20 text-center text-4xl font-black bg-white border-2 border-slate-200 rounded-2xl outline-none focus:border-green-500 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed disabled:border-slate-200" placeholder="-">
+                                            <input type="number" min="0" id="p-score-2" onclick="openPlayerNumpad(2)" onfocus="openPlayerNumpad(2)" readonly class="w-full h-20 text-center text-4xl font-black bg-white border-2 border-slate-200 rounded-2xl outline-none focus:border-red-500 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed disabled:border-slate-200" placeholder="-">
+                                        </div>
+                                    </div>
+                                    <button id="p-submit-btn" onclick="submitScore()" class="w-full bg-slate-900 text-white py-4 rounded-xl font-bold shadow-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed">Valider le Score</button>
+                                </div>
+                            </div>
+                            <div id="player-wait-screen" class="hidden text-center py-12 px-6">
+                                <div id="wait-info-bye">
+                                    <div class="w-28 h-28 bg-slate-100 rounded-full mx-auto flex items-center justify-center mb-6"><i data-lucide="coffee" class="w-10 h-10 text-slate-400"></i></div>
+                                    <h2 class="text-2xl font-bold text-slate-800 mb-2">Vous êtes exempté</h2>
+                                    <p class="text-slate-500">Prochaine ronde après la fin de celle-ci.</p>
+                                </div>
+                                <div id="wait-info-match" class="hidden">
+                                    <div class="w-28 h-28 bg-slate-100 rounded-full mx-auto flex items-center justify-center mb-6"><i data-lucide="swords" class="w-10 h-10 text-slate-400"></i></div>
+                                    <h2 class="text-2xl font-bold text-slate-800 mb-2">Prochain match</h2>
+                                    <p class="text-slate-500 mb-4">Votre match se jouera lors d'une prochaine rotation.</p>
+                                    <div class="bg-white p-4 rounded-xl border border-slate-200 max-w-xs mx-auto">
+                                        <div class="text-xs text-slate-400 font-bold">Rotation <span id="wait-rotation-num"></span></div>
+                                        <div class="text-lg font-bold">Terrain <span id="wait-court-num"></span></div>
+                                        <div class="text-sm text-slate-600 mt-1">vs <span id="wait-opponent-name" class="font-bold"></span></div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                
+                    <!-- MODAL QR CODE -->
+                    <div id="modal-qr" class="hidden fixed inset-0 bg-slate-900/90 z-[60] flex items-center justify-center p-4 fade-in backdrop-blur-sm">
+                        <div class="bg-white p-8 rounded-3xl max-w-sm w-full text-center relative shadow-2xl">
+                            <button onclick="document.getElementById('modal-qr').classList.add('hidden')" class="absolute top-4 right-4 text-slate-400 hover:bg-slate-100 p-2 rounded-full"><i data-lucide="x" class="w-5 h-5"></i></button>
+                            <h3 class="text-2xl font-black mb-2 text-slate-800">Accès Joueur</h3>
+                            <p class="text-slate-500 text-sm mb-6">Faites scanner ce QR Code par les joueurs avec leur téléphone. Ils arriveront sur un écran pour se sélectionner et voir leurs matchs.</p>
+                            <div class="bg-white p-2 rounded-xl border border-slate-200 shadow-sm inline-block mb-6">
+                                <div id="qrcode" class="flex justify-center"></div>
+                            </div>
+                    <div class="text-left">
+                        <label class="text-[10px] font-bold text-slate-400 uppercase ml-1">Ou partagez ce lien direct</label>
+                        <div class="bg-slate-100 p-3 rounded-xl text-xs font-mono break-all text-slate-600 select-all border border-slate-200" id="share-link">...</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- MODAL ADMIN QR CODE -->
+            <div id="modal-admin-qr" class="hidden fixed inset-0 bg-slate-900/90 z-[60] flex items-center justify-center p-4 fade-in backdrop-blur-sm">
+                <div class="bg-white p-8 rounded-3xl max-w-sm w-full text-center relative shadow-2xl">
+                    <button onclick="document.getElementById('modal-admin-qr').classList.add('hidden')" class="absolute top-4 right-4 text-slate-400 hover:bg-slate-100 p-2 rounded-full"><i data-lucide="x" class="w-5 h-5"></i></button>
+                    <h3 class="text-2xl font-black mb-2 text-slate-800 flex justify-center items-center gap-2"><i data-lucide="crown" class="w-5 h-5 text-emerald-500"></i> Accès Admin</h3>
+                    <p class="text-slate-500 text-sm mb-6">Scannez ce QR Code sur un autre appareil pour ouvrir le panneau admin.</p>
+                    <div class="bg-white p-2 rounded-xl border border-slate-200 shadow-sm inline-block mb-6">
+                        <div id="admin-qrcode" class="flex justify-center"></div>
+                    </div>
+                    <div class="text-left">
+                        <label class="text-[10px] font-bold text-slate-400 uppercase ml-1">Ou partagez ce lien direct</label>
+                        <div class="bg-slate-100 p-3 rounded-xl text-xs font-mono break-all text-slate-600 select-all border border-slate-200" id="admin-share-link">...</div>
+                    </div>
+                </div>
+            </div>
+                
+                    <!-- MODAL HISTORIQUE JOUEUR -->
+                    <div id="modal-history" class="hidden fixed inset-0 bg-slate-900/90 z-[70] flex items-center justify-center p-4 fade-in backdrop-blur-sm">
+                        <div class="bg-white rounded-3xl max-w-lg w-full relative shadow-2xl overflow-hidden flex flex-col max-h-[80vh]">
+                            <div class="bg-slate-50 p-4 border-b border-slate-200 flex justify-between items-center">
+                                <h3 class="text-lg font-black text-slate-800 flex items-center gap-2"><i data-lucide="history" class="w-5 h-5 text-slate-400"></i> Historique : <span id="hist-p-name" class="text-indigo-600">Joueur</span></h3>
+                                <button onclick="document.getElementById('modal-history').classList.add('hidden')" class="bg-slate-200 hover:bg-slate-300 p-2 rounded-full"><i data-lucide="x" class="w-4 h-4"></i></button>
+                            </div>
+                            <div class="p-4 overflow-y-auto bg-slate-50/50 flex-grow" id="hist-list"></div>
+                            <div class="bg-white p-4 border-t border-slate-200 text-xs text-slate-500 text-center">Score Buchholz Total : <span id="hist-buchholz" class="font-bold text-slate-800 text-sm">0</span></div>
+                        </div>
+                    </div>
+                
+                    <!-- MODAL CLASSEMENT JOUEUR -->
+                    <div id="modal-player-standings" class="hidden fixed inset-0 bg-slate-900/90 z-[70] flex items-center justify-center p-4 fade-in backdrop-blur-sm">
+                        <div class="bg-white rounded-3xl max-w-lg w-full relative shadow-2xl overflow-hidden flex flex-col max-h-[80vh]">
+                            <div class="bg-slate-50 p-4 border-b border-slate-200 flex justify-between items-center">
+                                <h3 class="text-lg font-black text-slate-800 flex items-center gap-2"><i data-lucide="list-ordered" class="w-5 h-5 text-slate-400"></i> Classement Général</h3>
+                                <button onclick="document.getElementById('modal-player-standings').classList.add('hidden')" class="bg-slate-200 hover:bg-slate-300 p-2 rounded-full"><i data-lucide="x" class="w-4 h-4"></i></button>
+                            </div>
+                            <div class="flex-grow overflow-y-auto">
+                                <table class="w-full text-sm text-left"><thead class="bg-slate-50 text-slate-500 font-bold text-xs uppercase border-b border-slate-200 sticky top-0"><tr><th class="p-4 w-12 text-center">#</th><th class="p-4">Joueur</th><th class="p-4 text-center">V</th><th class="p-4 text-center">Pts</th><th class="p-4 text-center">Diff</th></tr></thead><tbody id="player-standings-body" class="divide-y divide-slate-100"></tbody></table>
+                            </div>
+                        </div>
+                    </div>
+
+    <!-- NUMPAD MODAL -->
+    <div id="numpad-modal" class="hidden fixed inset-0 bg-slate-900/80 z-[80] flex items-end justify-center p-4 backdrop-blur-sm" onclick="closeNumpad()">
+        <div class="bg-white rounded-2xl shadow-2xl w-full max-w-xs" onclick="event.stopPropagation()">
+            <div id="numpad-display" class="p-4 text-right text-4xl font-black text-slate-800 border-b border-slate-200"></div>
+            <div class="grid grid-cols-3 gap-1 p-1">
+                <button onclick="numpadDigit('1')" class="p-4 text-2xl font-bold rounded-lg hover:bg-slate-100 active:bg-slate-200 h-16">1</button>
+                <button onclick="numpadDigit('2')" class="p-4 text-2xl font-bold rounded-lg hover:bg-slate-100 active:bg-slate-200 h-16">2</button>
+                <button onclick="numpadDigit('3')" class="p-4 text-2xl font-bold rounded-lg hover:bg-slate-100 active:bg-slate-200 h-16">3</button>
+                <button onclick="numpadDigit('4')" class="p-4 text-2xl font-bold rounded-lg hover:bg-slate-100 active:bg-slate-200 h-16">4</button>
+                <button onclick="numpadDigit('5')" class="p-4 text-2xl font-bold rounded-lg hover:bg-slate-100 active:bg-slate-200 h-16">5</button>
+                <button onclick="numpadDigit('6')" class="p-4 text-2xl font-bold rounded-lg hover:bg-slate-100 active:bg-slate-200 h-16">6</button>
+                <button onclick="numpadDigit('7')" class="p-4 text-2xl font-bold rounded-lg hover:bg-slate-100 active:bg-slate-200 h-16">7</button>
+                <button onclick="numpadDigit('8')" class="p-4 text-2xl font-bold rounded-lg hover:bg-slate-100 active:bg-slate-200 h-16">8</button>
+                <button onclick="numpadDigit('9')" class="p-4 text-2xl font-bold rounded-lg hover:bg-slate-100 active:bg-slate-200 h-16">9</button>
+                <button onclick="numpadBackspace()" class="p-4 rounded-lg hover:bg-slate-100 active:bg-slate-200 flex justify-center items-center h-16"><i data-lucide="delete" class="w-7 h-7 text-red-500"></i></button>
+                <button onclick="numpadDigit('0')" class="p-4 text-2xl font-bold rounded-lg hover:bg-slate-100 active:bg-slate-200 h-16">0</button>
+                <button onclick="numpadValidate()" class="p-4 rounded-lg bg-green-500 text-white hover:bg-green-600 flex justify-center items-center h-16"><i data-lucide="check" class="w-7 h-7"></i></button>
+            </div>
+        </div>
+    </div>
+                
+                </body>
+                </html>
+                
