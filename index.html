@@ -12,6 +12,8 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
     
     <script src="e2e.js"></script>
+    <script src="carnet-bridge.js"></script>
+    <script src="carnet-sync.js"></script>
     <!-- Firebase Setup -->
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
@@ -103,13 +105,136 @@
             setFullscreenButtonState(!!document.fullscreenElement);
         }
 
+        // ---------- Intégration Carnet de bord EPS ----------
+        const carnetMapKey = () => { const c = CarnetSync.context(); return c ? `carnetTid_${c.class.id}_${c.date}` : null; };
+
+        // Un tournoi par classe du carnet et par jour : retrouvé automatiquement, créé s'il n'existe pas
+        function carnetResolveTournament() {
+            if (!CarnetSync.embedded || !CarnetSync.hasContext()) return;
+            const key = carnetMapKey();
+            if (window.tournamentId) { try { localStorage.setItem(key, window.tournamentId); } catch (e) {} return; }
+            const known = localStorage.getItem(key);
+            if (known) {
+                window.tournamentId = known;
+                history.replaceState({}, '', `${window.location.pathname}?t=${known}`);
+            }
+        }
+
+        const carnetIsAdmin = (data) => {
+            const storedKey = getStoredAdminKey(data.id);
+            return (window.currentUser && data.adminId === window.currentUser.uid) || (data.adminKey && storedKey === data.adminKey);
+        };
+
+        let carnetNeedsStudentSync = true;
+        let carnetSyncLock = false;
+
+        // Importe les élèves présents : lien par id carnet, sinon par nom ; jamais de doublon
+        async function carnetSyncStudents() {
+            const data = window.tournamentData;
+            const presents = CarnetSync.presents();
+            const players = (data.players || []).map((p) => ({ ...p }));
+            const linked = new Set(players.filter((p) => p.carnetId).map((p) => p.carnetId));
+            let changed = false;
+            for (const st of presents) {
+                if (linked.has(st.id)) continue;
+                const n = CarnetSync.norm(st.name);
+                const same = players.find((p) => !p.carnetId && CarnetSync.norm(p.name) === n);
+                if (same) same.carnetId = st.id;
+                else players.push({ id: 'P' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), name: st.name, active: true, carnetId: st.id });
+                linked.add(st.id);
+                changed = true;
+            }
+            if (changed) await window.updateTournament({ players });
+        }
+
+        async function carnetOnData() {
+            if (!CarnetSync.embedded || !CarnetSync.hasContext()) return;
+            const data = window.tournamentData;
+            if (!data || !carnetIsAdmin(data)) return;
+            if (carnetNeedsStudentSync && !carnetSyncLock) {
+                carnetSyncLock = true;
+                try { await carnetSyncStudents(); carnetNeedsStudentSync = false; }
+                catch (e) { console.warn(e); }
+                finally { carnetSyncLock = false; }
+            }
+            CarnetSync.schedule();
+        }
+
+        // Statistiques complètes recalculées à chaque envoi (séance idempotente)
+        function carnetStats(data) {
+            const res = new Map();
+            (data.players || []).forEach((p) => res.set(p.id, { p, wins: 0, draws: 0, losses: 0, points: 0, diff: 0, buch: 0, rows: [], pending: false, resolved: 0 }));
+            (data.rounds || []).forEach((r, idx) => {
+                if (r.bye && res.has(r.bye)) {
+                    const s = res.get(r.bye); s.wins++; s.points += 3; s.resolved++;
+                    s.rows.push({ label: `Ronde ${idx + 1} · exempt (bye)`, value: '+3 pts' });
+                }
+                (r.matches || []).forEach((m) => {
+                    [[m.p1, m.p2, m.s1, m.s2], [m.p2, m.p1, m.s2, m.s1]].forEach(([me, opp, ms, os]) => {
+                        const s = res.get(me); if (!s) return;
+                        const o = res.get(opp);
+                        const label = `Ronde ${idx + 1} · vs ${o ? o.p.name : '?'}`;
+                        const a = parseInt(ms, 10), b = parseInt(os, 10);
+                        if (ms === '' || os === '' || isNaN(a) || isNaN(b)) { s.pending = true; s.rows.push({ label, value: 'en cours' }); return; }
+                        s.resolved++; s.diff += a - b;
+                        if (a > b) { s.wins++; s.points += 3; } else if (a === b) { s.draws++; s.points += 1; } else s.losses++;
+                        s.rows.push({ label, value: `${a}-${b} (${a > b ? 'V' : a < b ? 'D' : 'N'})` });
+                    });
+                });
+            });
+            (data.rounds || []).forEach((r) => (r.matches || []).forEach((m) => {
+                const a = res.get(m.p1), b = res.get(m.p2);
+                if (a && b) { a.buch += b.wins; b.buch += a.wins; }
+            }));
+            return res;
+        }
+
+        function carnetBuildSession(ctx) {
+            const data = window.tournamentData;
+            if (!data || !data.players) return null;
+            const res = carnetStats(data);
+            const all = [...res.values()];
+            const entries = [];
+            all.forEach((s) => {
+                if (!s.p.carnetId || !s.resolved) return;
+                const rank = 1 + all.filter((o) => o.points > s.points || (o.points === s.points && o.diff > s.diff)).length;
+                const rankTxt = `${rank}${rank === 1 ? 'er' : 'e'}`;
+                const details = [
+                    { group: 'Classement', label: 'Rang', value: `${rankTxt} / ${all.length}${s.pending ? ' (en cours)' : ''}` },
+                    { group: 'Classement', label: 'Points', value: s.points },
+                    { group: 'Classement', label: 'Victoires', value: s.wins },
+                    { group: 'Classement', label: 'Égalités', value: s.draws },
+                    { group: 'Classement', label: 'Défaites', value: s.losses },
+                    { group: 'Classement', label: 'Différence de points', value: (s.diff > 0 ? '+' : '') + s.diff },
+                    { group: 'Classement', label: 'Buchholz', value: s.buch },
+                    ...s.rows.map((r) => ({ group: 'Matchs', label: r.label, value: r.value })),
+                ];
+                entries.push({
+                    studentId: s.p.carnetId,
+                    summary: `${rankTxt}/${all.length} – ${s.points} pts${s.pending ? ' (en cours)' : ''}`,
+                    badges: [`${s.wins}V ${s.draws}N ${s.losses}D`, `${s.points} pts`, `${rankTxt}/${all.length}`, s.pending ? 'en cours' : 'terminé'],
+                    details,
+                });
+            });
+            return { id: `ronde-suisse-${data.id}`, title: 'Ronde suisse', activity: ctx.activity || 'Badminton', date: ctx.date, entries };
+        }
+
         async function init() {
+            if (CarnetSync.embedded) {
+                try { await CarnetSync.loadContext(); } catch (e) { console.warn('Carnet indisponible', e); }
+                CarnetSync.setBuilder(carnetBuildSession);
+                CarnetSync.onRefresh(async () => { carnetNeedsStudentSync = true; await carnetOnData(); });
+                carnetResolveTournament();
+            }
             if (window.tournamentId) await E2E.initKeyFromUrl(window.tournamentId);
             try { await signInAnonymously(auth); } catch (e) { }
             onAuthStateChanged(auth, (user) => {
                 if (user) {
                     window.currentUser = user;
                     if (window.tournamentId) setupListener(window.tournamentId);
+                    else if (CarnetSync.embedded && CarnetSync.hasContext()) {
+                        if (!window.carnetCreating) { window.carnetCreating = true; window.createTournament(); }
+                    }
                     else {
                         document.getElementById('loading-screen').classList.add('hidden');
                         document.getElementById('home-screen').classList.remove('hidden');
@@ -139,8 +264,13 @@
                     }
                     window.tournamentData = data;
                     renderApp();
+                    carnetOnData();
                 } else {
-                    alert("Tournoi introuvable.");
+                    if (CarnetSync.embedded && carnetMapKey()) {
+                        // tournoi lié au carnet supprimé : on repart sur un nouveau
+                        localStorage.removeItem(carnetMapKey());
+                        history.replaceState({}, '', window.location.pathname);
+                    } else alert("Tournoi introuvable.");
                     location.reload();
                 }
             });
@@ -241,7 +371,8 @@
         window.createTournament = async () => {
             if (!window.currentUser) return alert("Erreur connexion");
             const btn = document.getElementById('btn-create');
-            btn.innerHTML = "Création..."; btn.disabled = true;
+            if (btn) { btn.innerHTML = "Création..."; btn.disabled = true; }
+            const carnetCtx = CarnetSync.embedded ? CarnetSync.context() : null;
             
             const newId = 'T_' + Math.random().toString(36).substr(2, 6).toUpperCase();
             await E2E.createKey(newId); // clé locale uniquement (fragment d'URL + localStorage)
@@ -249,6 +380,7 @@
                 id: newId,
                 adminId: window.currentUser.uid,
                 adminKey: generateAdminKey(),
+                ...(carnetCtx ? { carnetClassId: carnetCtx.class.id } : {}),
                 players: [],
                 rounds: [],
                 currentRound: 0,
@@ -262,10 +394,12 @@
             try {
                 await setDoc(doc(db, 'artifacts', window.appId, 'public', 'data', 'tournaments', newId), initialData);
                 window.tournamentId = newId;
+                storeAdminKey(newId, initialData.adminKey);
+                if (carnetCtx) { try { localStorage.setItem(carnetMapKey(), newId); } catch (e) {} }
                 const newUrl = `${window.location.pathname}?t=${newId}#k=${E2E.getKeyString()}`;
                 window.history.pushState({path: newUrl}, '', newUrl);
                 setupListener(newId);
-            } catch (e) { alert(e.message); btn.disabled = false; }
+            } catch (e) { alert(e.message); if (btn) btn.disabled = false; }
         };
 
         window.updateTournament = async (newData) => {

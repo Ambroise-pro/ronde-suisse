@@ -6,6 +6,8 @@
   <title>Poules - BadSwiss</title>
   <link rel="icon" type="image/png" href="logo.png">
   <script src="e2e.js"></script>
+  <script src="carnet-bridge.js"></script>
+  <script src="carnet-sync.js"></script>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://unpkg.com/lucide@latest"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
@@ -28,11 +30,20 @@
     const auth = getAuth(app);
     const db = getFirestore(app);
 
+    // Carnet de bord EPS : contexte (classe, présents) lu avant de choisir la session
+    if (CarnetSync.embedded) {
+      try { await CarnetSync.loadContext(); } catch (e) { console.warn("Carnet indisponible", e); }
+    }
     const url = new URL(window.location.href);
     const tournamentId = url.searchParams.get("t") || "demo-poules";
     const poolId = url.searchParams.get("pool");
     const role = url.searchParams.get("role") === "player" || poolId ? "player" : "admin";
     let sessionId = url.searchParams.get("s") || null;
+    // Une session de poules par classe du carnet et par jour : retrouvée, jamais recréée
+    const carnetMapKey = CarnetSync.hasContext() ? `carnetPoules_${CarnetSync.context().class.id}_${CarnetSync.context().date}` : null;
+    if (role === "admin" && !sessionId && carnetMapKey) {
+      sessionId = localStorage.getItem(carnetMapKey);
+    }
     if (role === "admin" && !sessionId) {
       sessionId = crypto.randomUUID().slice(0, 8);
       const newUrl = new URL(window.location.href);
@@ -40,6 +51,7 @@
       history.replaceState({}, "", newUrl.toString());
     }
 
+    if (carnetMapKey && sessionId) { try { localStorage.setItem(carnetMapKey, sessionId); } catch (e) {} }
     const docKey = sessionId ? `${tournamentId}-${sessionId}` : `${tournamentId}-default`;
 
     // E2E : clé dans le fragment d'URL (#k=...), jamais envoyée au serveur
@@ -732,6 +744,87 @@
       await persist({ pools });
     };
 
+    // ---------- Intégration Carnet de bord EPS ----------
+    let carnetNeedsSync = true;
+    let carnetLock = false;
+
+    // Importe les élèves présents (lien par id carnet, sinon par nom) sans doublon ni suppression
+    const carnetSyncStudents = async () => {
+      const presents = CarnetSync.presents();
+      const freePlayers = state.freePlayers.map((p) => ({ ...p }));
+      const pools = state.pools.map((pool) => ({ ...pool, players: pool.players.map((p) => ({ ...p })) }));
+      const everyone = [...freePlayers, ...pools.flatMap((pool) => pool.players)];
+      const linked = new Set(everyone.filter((p) => p.carnetId).map((p) => p.carnetId));
+      let changed = false;
+      for (const st of presents) {
+        if (linked.has(st.id)) continue;
+        const n = CarnetSync.norm(st.name);
+        const same = everyone.find((p) => !p.carnetId && CarnetSync.norm(p.name) === n);
+        if (same) same.carnetId = st.id;
+        else { const np = { id: crypto.randomUUID(), name: st.name, carnetId: st.id }; freePlayers.push(np); everyone.push(np); }
+        linked.add(st.id);
+        changed = true;
+      }
+      if (changed) {
+        state = { ...state, freePlayers, pools };
+        await persist({ freePlayers, pools });
+      }
+    };
+
+    const carnetOnData = async () => {
+      if (!CarnetSync.embedded || !CarnetSync.hasContext() || role !== "admin") return;
+      if (carnetNeedsSync && !carnetLock && state && state._exists) {
+        carnetLock = true;
+        try { await carnetSyncStudents(); carnetNeedsSync = false; }
+        catch (e) { console.warn(e); }
+        finally { carnetLock = false; }
+      }
+      CarnetSync.schedule();
+    };
+
+    // Séance complète reconstruite à chaque envoi (même id = remplacement)
+    const carnetBuildSession = (ctx) => {
+      if (!state) return null;
+      const entries = [];
+      state.pools.forEach((pool) => {
+        const standings = computeStandings(pool);
+        const pending = pool.matches.some((m) => !Number.isFinite(m.s1) || !Number.isFinite(m.s2));
+        standings.forEach((s, idx) => {
+          const player = pool.players.find((p) => p.id === s.id);
+          if (!player || !player.carnetId || !s.played) return;
+          const rank = idx + 1;
+          const rankTxt = `${rank}${rank === 1 ? "er" : "e"}`;
+          const details = [
+            { group: "Classement", label: "Poule", value: pool.name },
+            { group: "Classement", label: "Rang", value: `${rankTxt} / ${standings.length}${pending ? " (en cours)" : ""}` },
+            { group: "Classement", label: "Points", value: s.points },
+            { group: "Classement", label: "Victoires", value: s.wins },
+            { group: "Classement", label: "Défaites", value: s.losses },
+            { group: "Classement", label: "Différence de points", value: (s.diff > 0 ? "+" : "") + s.diff }
+          ];
+          pool.matches.forEach((m) => {
+            if (m.p1 !== s.id && m.p2 !== s.id) return;
+            const opp = getPlayerName(pool, m.p1 === s.id ? m.p2 : m.p1);
+            const mine = m.p1 === s.id ? m.s1 : m.s2, theirs = m.p1 === s.id ? m.s2 : m.s1;
+            const done = Number.isFinite(mine) && Number.isFinite(theirs);
+            details.push({ group: "Matchs", label: `vs ${opp}`, value: done ? `${mine}-${theirs} (${mine > theirs ? "V" : mine < theirs ? "D" : "N"})` : "à jouer" });
+          });
+          entries.push({
+            studentId: player.carnetId,
+            summary: `${rankTxt}/${standings.length} – ${s.points} pts · ${pool.name}${pending ? " (en cours)" : ""}`,
+            badges: [pool.name, `${s.points} pts`, `${rankTxt}/${standings.length}`, pending ? "en cours" : "terminé"],
+            details
+          });
+        });
+      });
+      const theme = sportThemes[state.sport] || sportThemes.badminton;
+      return { id: `poules-${docKey}`, title: "Poules", activity: ctx.activity || theme.label, date: ctx.date, entries };
+    };
+    if (CarnetSync.embedded) {
+      CarnetSync.setBuilder(carnetBuildSession);
+      CarnetSync.onRefresh(async () => { carnetNeedsSync = true; await carnetOnData(); });
+    }
+
     signInAnonymously(auth).then(() => {
       if (role === "admin") ensureDoc();
     });
@@ -753,8 +846,10 @@
         matches: p.matches || [],
         doubleRound: typeof p.doubleRound === "boolean" ? p.doubleRound : false
       }));
+      data._exists = snap.exists();
       state = data;
       render();
+      carnetOnData();
     });
   </script>
 </head>
