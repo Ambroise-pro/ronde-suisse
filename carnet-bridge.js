@@ -24,6 +24,21 @@
     saveSession: function (session) { return call('saveSession', session); },
     storage: {get: function () { return call('storageGet'); }, set: function (value) { return call('storageSet', value); }},
     toast: function (message) { return call('toast', String(message)); },
+    imageToDataUrl: function (file, max, quality) {
+      max = max || 1280; quality = quality || 0.72;
+      return new Promise(function (resolve, reject) {
+        var isUrl = typeof file === 'string', url = isUrl ? file : URL.createObjectURL(file), img = new Image();
+        img.onload = function () {
+          var k = Math.min(1, max / Math.max(img.width, img.height, 1)), c = document.createElement('canvas');
+          c.width = Math.max(1, Math.round(img.width * k)); c.height = Math.max(1, Math.round(img.height * k));
+          c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+          if (!isUrl) URL.revokeObjectURL(url);
+          resolve(c.toDataURL('image/jpeg', quality));
+        };
+        img.onerror = function () { if (!isUrl) URL.revokeObjectURL(url); reject(new Error('Image illisible.')); };
+        img.src = url;
+      });
+    },
     close: function () { return call('close'); }
   };
 })();
