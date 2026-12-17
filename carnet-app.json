@@ -1,7 +1,7 @@
 {
   "id": "ronde-suisse",
   "name": "Ronde suisse",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "icon": "🏸",
   "description": "Tournoi en ronde suisse avec chrono, rotations de terrains et classement en direct.",
   "activity": "Badminton",
